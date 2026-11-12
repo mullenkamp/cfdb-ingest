@@ -116,3 +116,39 @@ cfdb-to-int nz_ifs.cfdb --init 2026-09-13T00 -h 3 -p /run/IFS
 ```
 
 writes `IFS:2026-09-13_00`, `IFS:2026-09-13_03`, ... for `metgrid.exe` -- see [WPS Export](wps-export.md).
+
+## The dissemination feed (`IfsFeedIngest`)
+
+ECMWF's paid dissemination pushes one file per forecast step (`hwh_<feed>_..._<step>h`, no extension), plus one
+`an` file per cycle holding the land-sea mask. `IfsFeedIngest` (`cfdb_ingest/ifs_feed.py`) reads them into the same
+`grid_forecast` layout, with model levels instead of pressure levels:
+
+```python
+from cfdb_ingest import IfsFeedIngest
+from cfdb_ingest.ifs_feed import IFS_FEED_WPS_KEYS
+
+files = an_file + fc_files_0_to_144_every_3h          # one regular lead axis per dataset
+IfsFeedIngest(files).convert('nz_paid_0p1_3h.cfdb', variables=IFS_FEED_WPS_KEYS)
+```
+
+```bash
+cfdb-ingest ifs-feed <cycle dir or files> nz_paid_0p1_3h.cfdb     # default: the WRF-forcing set
+```
+
+What it handles, and refuses rather than guesses:
+
+- GRIB1 (`grid_simple`) and GRIB2 (`grid_ccsds`) messages in one file; nothing keys on `stepType`.
+- Two areas split at 180 E (GRIB1 spells the east origin -180): both must hold every field, on fixed grids that
+  share the 180 column; the copies are compared within 1.05 packing steps and the west one is kept.
+- `t`/`q`/`u`/`v` on `hybrid` levels, which must be contiguous and end at the surface; `lnsp` and `z` on hybrid
+  level 1; identical hybrid coefficients (`pv`) in every model-level message.
+- `stl1-4` / `swvl1-4` on `depthBelowLandLayer`, each at its layer's top depth.
+- `lsm` from the `an` file only, broadcast to every lead (per source); every other source must be present at every
+  lead, or the cycle is refused before anything is written.
+- One init and one run fingerprint (centre, class, stream, expver, generating process) per cycle; scanning
+  west-east, north-south.
+- Units checked per source, as in `IfsIngest`.
+
+Variables: [IFS feed variables](../reference/ifs-feed-variables.md). Fixtures: `cfdb_ingest.ifs_feed_synthetic`
+builds a cycle the way ECMWF builds the real files (both editions, both areas, interleaved messages, real L137
+coefficients).

@@ -299,6 +299,21 @@ class TestForecastCli:
         result = runner.invoke(app, ['wrf', str(files[0]), str(tmp_path / 'g.cfdb'), '-v', 'T2', '--forecast', '--leads', '0-48'])
         assert result.exit_code != 0
 
+    def test_ifs_feed_and_cfdb_to_int_model_levels(self, tmp_path, monkeypatch):
+        pytest.importorskip('eccodes')
+        from cfdb_ingest.ifs_feed_synthetic import write_cycle
+
+        cycle = write_cycle(tmp_path / 'cycle')
+        out = tmp_path / 'feed.cfdb'
+        result = runner.invoke(app, ['ifs-feed', str(cycle[0].parent), str(out)])
+        assert result.exit_code == 0, result.output
+        assert "'n_leads': 3" in result.output and "'LNSP'" in result.output
+        monkeypatch.chdir(tmp_path)
+        result = runner.invoke(app, ['cfdb-to-int', str(out), '--init', '2026-11-04T00', '-h', '3', '-p', 'IFS'])
+        assert result.exit_code == 0, result.output
+        assert 'Model levels (3): 135..137' in result.output
+        assert sorted(p.name for p in tmp_path.glob('IFS:*')) == ['IFS:2026-11-04_00', 'IFS:2026-11-04_03', 'IFS:2026-11-04_06']
+
     def test_ifs_and_cfdb_to_int_init(self, tmp_path, monkeypatch, ifs_cycle_dir):
         out = tmp_path / 'ifs.cfdb'
         result = runner.invoke(app, ['ifs', str(ifs_cycle_dir), str(out), '--preset', 'wps', '-b', '160,-50,190,-30', '--max-lead-hours', '6'])

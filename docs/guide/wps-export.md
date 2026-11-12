@@ -93,6 +93,18 @@ cfdb-to-int nz_ifs.cfdb --init 2026-09-13T00 -h 3 -p IFS     # IFS:2026-09-13_00
 `--start-date` / `--end-date` then filter by valid time. An init the dataset does not mark complete is
 refused before any file is written.
 
+### Model-level datasets (the IFS feed)
+
+A dataset whose upper-air fields are on `model_level` (from `IfsFeedIngest`) is exported per model level `k` with
+`xlvl = k`: `TT`, `UU`, `VV`, `SPECHUMD` (clipped at 0), and the computed `PRESSURE`, `GHT` (written as `HGT` by the
+intermediate-file writer) and `RH`. `PSFC` is `exp(log_surface_pressure)`; the stored `surface_pressure` is not
+exported in this mode. Heights are integrated upward from the surface geopotential by ECMWF's formula
+(`cfdb_ingest/hybrid.py`; WPS's `calc_ecmwf_p` cannot be used when the upper levels are absent). metgrid then sees
+the model levels plus the surface (95 for levels 44-137); `num_metgrid_levels` follows.
+
+A variable that some table exports but that sits on any other vertical coordinate is refused (before 0.9.0 it fell
+into the surface group and the files carried no upper air).
+
 ### Step 3: Run metgrid.exe
 
 Set `fg_name` in your `namelist.wps` to point to the output files:

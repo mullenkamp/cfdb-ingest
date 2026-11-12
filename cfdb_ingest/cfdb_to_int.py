@@ -30,9 +30,10 @@ from typing_extensions import Annotated
 from wrf_to_int import IntermediateFile, Projections, MapProjection, write_slab
 
 from cfdb_ingest import forecast as fc
-from cfdb_ingest import thermo
+from cfdb_ingest import hybrid, thermo
 
 _HEIGHT_SUFFIX = re.compile(r'_(\d+)m$')
+_HEIGHT_COORD = re.compile(r'height_\d+m')
 _DATE_FORMATS = ['%Y-%m-%d', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M', '%Y-%m-%dT%H', '%Y-%m-%d_%H']
 
 
@@ -192,6 +193,19 @@ SOIL_VARS = [
     ('soil_layer_temp', 'ST', 'K', 'Soil temperature'),
 ]
 
+# Model-level (IFS hybrid) export: these must all be present; PRESSURE, GHT and RH are computed (hybrid.py), and
+# PSFC is exp(log_surface_pressure) -- never the stored ``sp`` (heights 16x worse at 925 hPa in the paid-feed test).
+MODEL_LEVEL_REQUIRED = ('air_temperature', 'specific_humidity', 'u_wind', 'v_wind')
+MODEL_LEVEL_SURFACE_REQUIRED = ('log_surface_pressure', 'terrain_height')
+
+# metgrid's 16-point interpolation (WPS interp_module.F: `sixteen_pt` puts 1e-20 for an exact 0, and `oned` tests
+# products of neighbours against 0 as missing-data markers) changes method around pairs of exact zeros: met_em winds
+# moved by up to 0.64 m/s on the paid-feed test cycle. A packed 0.01 m/s template turns every |u| < 0.005 into one, and
+# ECMWF's own packing makes a few. Winds are the only practical exposure (the other 16-point fields are never exactly 0,
+# or masked), so an exact 0.0 wind is written as WIND_ZERO_NUDGE instead -- far below any measurement.
+WIND_ZERO_NUDGE = 1e-6
+_WIND_FIELDS = {'UU', 'VV'}
+
 # Fields whose WPS meaning is a 0/1 flag; IFS stores a fraction.
 _FLAG_FIELDS = {'LANDSEA'}
 
@@ -210,20 +224,60 @@ _WPS_SURFACE_HEIGHT_M = {
 # Dataset introspection
 
 
+MODEL_LEVEL_COORD = 'model_level'
+_EXPORTED_NAMES = None  # canonical names any table exports (built lazily, after the tables below exist)
+
+
+def _exported_names() -> set:
+    global _EXPORTED_NAMES
+    if _EXPORTED_NAMES is None:
+        _EXPORTED_NAMES = (
+            {_canon(r[0]) for r in PRESSURE_LEVEL_VARS}
+            | {_canon(r[0]) for r in SURFACE_VARS}
+            | {_canon(r[0]) for r in SOIL_VARS}
+            | {_canon(n) for n in MODEL_LEVEL_REQUIRED}
+        )
+    return _EXPORTED_NAMES
+
+
 def _classify_data_vars(ds):
     """
-    {'levels': {canon: dv}, 'surface': {canon: dv}, 'soil': {canon: dv}} keyed by canonical name.
+    {'levels': {canon: dv}, 'model_levels': {canon: dv}, 'surface': {canon: dv}, 'soil': {canon: dv}} keyed by
+    canonical name.
 
-    A variable is a level field when it has the ``pressure`` coordinate, a soil field when it has
-    ``depth``, and a surface field otherwise (a ``height_Xm`` coordinate, or the legacy 3-D layout).
+    A variable is a level field when it has the ``pressure`` coordinate, a model-level field when it has
+    ``model_level``, a soil field when it has ``depth``, and a surface field when its only non-horizontal,
+    non-time coordinate is a ``height_Xm`` one (or it has none: the legacy 3-D layout). A variable that some
+    table exports but that sits on any OTHER coordinate is refused: before 0.9.0 such a variable (model-level
+    temperature) fell into the surface group, lost to the 2 m one, and the files carried no upper air at all
+    (review ifs-feed-plan-1, finding 1).
     """
-    groups = {'levels': {}, 'surface': {}, 'soil': {}}
+    groups = {'levels': {}, 'model_levels': {}, 'surface': {}, 'soil': {}}
     surface_by_height = {}  # canon -> {height m or None: dv}
+    x_name, y_name = _xy_coord_names(ds)
+    axes = {fc.FRT, fc.LEAD, 'time', x_name, y_name}
     for name in ds.data_var_names:
         dv = ds[name]
         coords = dv.coord_names
         canon = _canon(name)
-        group = 'levels' if 'pressure' in coords else 'soil' if 'depth' in coords else 'surface'
+        if 'pressure' in coords:
+            group = 'levels'
+        elif MODEL_LEVEL_COORD in coords:
+            group = 'model_levels'
+        elif 'depth' in coords:
+            group = 'soil'
+        else:
+            group = 'surface'
+            other = [c for c in coords if c not in axes and not _HEIGHT_COORD.fullmatch(c)]
+            if other:
+                if canon in _exported_names():
+                    raise ValueError(
+                        f'{name!r} is on coordinate(s) {other}, which cfdb-to-int does not know how to export; '
+                        f'refusing rather than writing it as a surface field (0.8.1 wrote its first level as the '
+                        f'surface field). WPS needs pressure or model levels: ingest with vertical_coord="pressure", '
+                        f'or export a dataset that holds only surface fields'
+                    )
+                continue
         if group == 'surface':
             m = _HEIGHT_SUFFIX.search(name)
             height = int(m.group(1)) if m else None
@@ -338,6 +392,8 @@ def _finish(slab, scale, wps):
         out = out * scale
     if wps in _FLAG_FIELDS:
         out = np.where(np.isnan(out), np.nan, (out >= 0.5).astype('float64'))
+    if wps in _WIND_FIELDS:
+        out = np.where(out == 0.0, WIND_ZERO_NUDGE, out)
     return out
 
 
@@ -389,6 +445,25 @@ def convert_cfdb_to_int(
         pressure_levels = np.asarray(ds['pressure'].data) if 'pressure' in ds.coord_names else None
         soil_depths = np.asarray(ds['depth'].data) if 'depth' in ds.coord_names else None
 
+        # model-level (IFS hybrid) mode: PRESSURE / GHT / RH computed per level, PSFC from lnsp
+        model_mode = bool(groups['model_levels'])
+        if model_mode:
+            if groups['levels']:
+                raise ValueError('the dataset holds both pressure-level and model-level fields; export one vertical coordinate')
+            if not is_forecast:
+                raise ValueError('model-level export is implemented for grid_forecast datasets only')
+            missing = [n for n in MODEL_LEVEL_REQUIRED if n not in groups['model_levels']]
+            missing += [n for n in MODEL_LEVEL_SURFACE_REQUIRED if n not in groups['surface']]
+            if missing:
+                raise ValueError(f'model-level export needs {missing}, which the dataset does not hold')
+            ml_attrs = ds[MODEL_LEVEL_COORD].attrs.data
+            a_half, b_half = ml_attrs.get('hybrid_a_half'), ml_attrs.get('hybrid_b_half')
+            if not a_half or not b_half or len(a_half) != len(b_half):
+                raise ValueError(f'the {MODEL_LEVEL_COORD} coordinate lacks its hybrid_a_half / hybrid_b_half coefficients')
+            a_half, b_half = np.asarray(a_half, dtype='float64'), np.asarray(b_half, dtype='float64')
+            model_levels = [int(k) for k in np.asarray(ds[MODEL_LEVEL_COORD].data)]
+            hybrid.check_levels(model_levels, len(a_half))
+
         # the field list: (group, canonical cfdb name, WPS field, xlvl or None, units, desc, scale)
         fields = []
         used_wps = {}
@@ -396,8 +471,12 @@ def convert_cfdb_to_int(
             canon = _canon(cfdb_name)
             if canon in groups['levels']:
                 fields.append(('levels', canon, wps, None, units, desc, scale))
+        if model_mode:
+            used_wps['PSFC'] = 'log_surface_pressure'  # exp(lnsp); the stored sp is never exported in this mode
         for cfdb_name, wps, xlvl, units, desc, scale in SURFACE_VARS:
             canon = _canon(cfdb_name)
+            if model_mode and wps == 'PSFC':
+                continue
             if canon in groups['surface']:
                 if wps in used_wps:
                     raise ValueError(
@@ -417,6 +496,8 @@ def convert_cfdb_to_int(
         print(f'Records:        {len(records)} ({records[0][1]} .. {records[-1][1]}), interval {hour_interval} h')
         if pressure_levels is not None:
             print(f'Pressure levels ({len(pressure_levels)}): {[int(p / 100) for p in pressure_levels]} hPa')
+        if model_mode:
+            print(f'Model levels ({len(model_levels)}): {model_levels[0]}..{model_levels[-1]} (PRESSURE, GHT, RH computed; PSFC = exp(lnsp))')
         print(
             f'Fields:         {sorted({f[2] for f in fields} | ({"RH"} if rh2_from_td else set()))}'
             f'{" + soil " + str([p for _, p, _, _ in soil_fields]) if soil_fields else ""}'
@@ -460,6 +541,44 @@ def convert_cfdb_to_int(
                     intfile, hdate = files[prefix]
                     rh = thermo.rh_from_t_td(t_slabs[prefix], td) * 100.0
                     write_slab(intfile, rh, 200100.0, proj, 'RH', hdate, '%', map_source, 'Relative humidity')
+
+            if model_mode:
+                init_idx = records[0][0][0]
+                lead_idx = np.array([prefix[1] for prefix, _ in records])
+                ml = groups['model_levels']
+                k_index = {k: i for i, k in enumerate(model_levels)}
+
+                def mrow(dv, level_idx=None):
+                    """One (init, level) chunk-row, restricted to the selected records: (n_record, ny, nx)."""
+                    return _row(dv, init_idx, level_idx)[lead_idx]
+
+                ps = np.exp(mrow(groups['surface']['log_surface_pressure']))
+                zs = mrow(groups['surface']['terrain_height']) * hybrid.G
+                for i, (prefix, _) in enumerate(records):
+                    intfile, hdate = files[prefix]
+                    write_slab(intfile, ps[i], 200100.0, proj, 'PSFC', hdate, 'Pa', map_source, 'Surface pressure (exp lnsp)')
+                levels_up = hybrid.full_level_fields(
+                    lambda k: mrow(ml['air_temperature'], k_index[k]),
+                    lambda k: np.clip(mrow(ml['specific_humidity'], k_index[k]), 0.0, None),
+                    ps, zs, a_half, b_half, model_levels,
+                )
+                for k, t, q, p_full, ght in levels_up:
+                    u, v = mrow(ml['u_wind'], k_index[k]), mrow(ml['v_wind'], k_index[k])
+                    if np.isnan(u).any() or np.isnan(v).any():
+                        raise ValueError(f'wind on model level {k} holds missing values; refusing a partial boundary set')
+                    out = (
+                        ('TT', t, 'K', 'Temperature'),
+                        ('UU', u, 'm s-1', 'U-component of wind'),
+                        ('VV', v, 'm s-1', 'V-component of wind'),
+                        ('SPECHUMD', q, 'kg kg-1', 'Specific humidity'),
+                        ('PRESSURE', p_full, 'Pa', 'Pressure'),
+                        ('GHT', ght, 'm', 'Geopotential height'),
+                        ('RH', thermo.rh_from_q_t_p(q, t, p_full) * 100.0, '%', 'Relative humidity'),
+                    )
+                    for i, (prefix, _) in enumerate(records):
+                        intfile, hdate = files[prefix]
+                        for wps, arr, units, desc in out:
+                            write_slab(intfile, _finish(arr[i], 1.0, wps), float(k), proj, wps, hdate, units, map_source, desc)
 
             for canon, wps_prefix, units, desc in soil_fields:
                 dv = groups['soil'][canon]

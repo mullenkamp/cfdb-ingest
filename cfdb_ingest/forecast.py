@@ -143,9 +143,11 @@ def validate_spatial(
     y: np.ndarray,
     levels: Optional[np.ndarray] = None,
     depths: Optional[np.ndarray] = None,
+    level_name: str = 'pressure',
 ) -> None:
-    """The target's spatial (and level / depth) coordinates must equal the incoming data's."""
-    for name, values in ((x_name, x), (y_name, y), ('pressure', levels), ('depth', depths)):
+    """The target's spatial (and level / depth) coordinates must equal the incoming data's. ``level_name`` is the
+    level coordinate (``pressure``; ``model_level`` for the IFS feed's hybrid levels, cfdb-ingest 0.9.0)."""
+    for name, values in ((x_name, x), (y_name, y), (level_name, levels), ('depth', depths)):
         if values is None:
             continue
         if name not in ds.coord_names:
@@ -168,6 +170,7 @@ def validate_target(
     levels: Optional[np.ndarray] = None,
     depths: Optional[np.ndarray] = None,
     crs=None,
+    level_name: str = 'pressure',
 ) -> None:
     """
     An existing target must be a ``grid_forecast`` with the forecast axis pair, the incoming CRS (when
@@ -181,7 +184,7 @@ def validate_target(
             raise ValueError(f'target lacks the {name!r} coordinate')
     if crs is not None:
         check_crs(ds, crs)
-    validate_spatial(ds, x_name=x_name, y_name=y_name, x=x, y=y, levels=levels, depths=depths)
+    validate_spatial(ds, x_name=x_name, y_name=y_name, x=x, y=y, levels=levels, depths=depths, level_name=level_name)
 
 
 ######################################################

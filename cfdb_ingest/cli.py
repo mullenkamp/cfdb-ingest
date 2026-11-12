@@ -175,6 +175,27 @@ def ifs(
     print(result)
 
 
+@app.command(name='ifs-feed')
+def ifs_feed(
+    input_paths: Annotated[List[Path], typer.Argument(help="One cycle's dissemination-feed files (the an file and the fc steps of one lead axis), or a directory of hwh_* files.")],
+    target: Annotated[Path, typer.Argument(help="Output cfdb path (created, or appended to).")],
+    variables: Annotated[Optional[str], typer.Option("--variables", "-v", help="Comma-separated mapping keys, GRIB shortNames or cfdb names; default the WRF-forcing set, every row of which must be present.")] = None,
+    max_lead_hours: Annotated[Optional[int], typer.Option("--max-lead-hours", help="Drop leads beyond this.")] = None,
+    chunk_shape: Annotated[Optional[str], typer.Option("--chunk-shape", "-c", help="Chunk shape as init,lead,z,y,x.")] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Replace an init the dataset already holds complete.")] = False,
+    compression: Annotated[Optional[str], typer.Option(help="Compression: zstd or lz4 (new datasets only).")] = None,
+):
+    """Ingest one cycle of ECMWF's dissemination feed (GRIB1 + GRIB2, two areas, model levels) into a grid_forecast."""
+    from cfdb_ingest.ifs_feed import IFS_FEED_WPS_KEYS, IfsFeedIngest
+
+    ingest = IfsFeedIngest(input_paths)
+    var_list = [v.strip() for v in variables.split(",")] if variables else list(IFS_FEED_WPS_KEYS)
+    chunks = tuple(int(x) for x in chunk_shape.split(",")) if chunk_shape else None
+    cfdb_kwargs = {"compression": compression} if compression is not None else {}
+    result = ingest.convert(target, variables=var_list, max_lead_hours=max_lead_hours, chunk_shape=chunks, overwrite=overwrite, **cfdb_kwargs)
+    print(result)
+
+
 @app.command()
 def era5(
     input_paths: Annotated[List[Path], typer.Argument(help="ERA5 NetCDF files or directory.")],

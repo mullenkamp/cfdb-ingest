@@ -33,14 +33,18 @@ uv run pytest cfdb_ingest/tests/test_era5.py::TestConvertSurface::test_2m_variab
   - `wrf.py` (0.7.0) -- `WrfPlevIngest(WrfIngest)` for WRF pressure-level diagnostics (`wrfplevels`, auxhist23): native `pressure` axis from `P_PL`, `p_lev_missing` -> NaN in `_post_block_transform`, U_PL/V_PL rotated with `grid_rotation` (analytic; `static_path` wrfout cross-check). Reference: `docs/reference/wrf-plevel-variables.md`.
   - `era5.py` -- `Era5Ingest(H5Ingest)` for NCAR ERA5 NetCDF files. One-variable-per-file handling with `_var_file_map`/`_var_time_map`. EPSG:4326 lat/lon grid. 94 variable mappings. Z disambiguation (pressure-level vs invariant). Split/combined output modes.
   - `ifs.py` -- `IfsIngest` for ECMWF IFS open-data forecast GRIB2 (one cycle per instance; standalone, no h5py machinery). Two-pass read (headers, then per (variable, level) decode/clip) into a `grid_forecast` dataset via `ForecastWriter`. 31 variable mappings; eccodes is the optional `ifs` extra (`eccodeslib` for CCSDS packing).
+  - `ifs.py` (0.9.0) -- the open-data internals are class-level hooks (`variable_mapping`, `source_units`, `transforms`, `stack_transforms`, `level_category`, `level_coord_name`, `invariant_sources`, `_classify`, `_check_units`, `_check_ready`, `_select_levels`, `_level_keys`, `_create_level_coord`, `_validate_level_coord`); the module tables stay as the open-data values (ifs-download imports them). The open path is byte-identical to 0.8.1 (A/B over 8 scenarios incl. a cross-version append and the tiling branch, raw chunk bytes + order-sensitive sys meta + attrs; four silent plants each detected).
+  - `ifs_feed.py` (0.9.0) -- `IfsFeedIngest(IfsIngest)` for ECMWF's dissemination feed (the paid `hwh_` files): GRIB1 + GRIB2 in one file, two areas joined at 180 (seam checked within `SEAM_SLACK` = 1.05 packing steps; the west copy kept), `t`/`q`/`u`/`v` on `hybrid` levels with the hybrid coefficients in the `model_level` coordinate's attrs, `lnsp`/`z` on hybrid level 1, `stl`/`swvl` on `depthBelowLandLayer`, `lsm` from the `an` file (`invariant_sources`), a run fingerprint, and `_check_ready` (every source at every lead, before any write). `IFS_FEED_VARIABLE_MAPPING` (29 rows, the WRF-forcing set; float32 for model-level `t`/`q`, every wind, terrain height, lnsp, lsm -- winds because the 0.01 m/s template makes exact zeros that metgrid's 16-point `oned` mishandles, up to 0.64 m/s in met_em).
+  - `hybrid.py` (0.9.0) -- pressure and geopotential height on model levels (ECMWF `compute_geopotential_on_ml`, alpha term, RD 287.06), integrated upward over whole lead rows; refuses level 1, gaps, and NaN.
+  - `ifs_feed_synthetic.py` (0.9.0, public) -- an ECMWF-shaped feed cycle (both editions, both areas, interleaved messages, real L137 `pv`, `bitsPerValue = 0` fields, negative `swvl`, `sp` 500 Pa off `exp(lnsp)`, a negative `q`) with `faults=` for refusal tests.
   - `forecast_archive.py` -- the S3 archive protocol (extra `archive`): open/refuse-create, retention, two-commit `push_and_mark`, sidecar, flock, SIGTERM, `break_locks`.
   - `wrf_synthetic.py` -- deterministic synthetic wrfout generator for tests (public, like `ifs_synthetic`).
   - `grid.py` (0.6.0) -- the rules for growing one `grid` dataset over many `convert(..., extend=True)` calls: `validate_target`, `place_times` (append / prepend across placeholder gaps / overwrite; refuses non-consecutive, off-step, both-ends), `time_anchor`, `time_bands` (bands on the absolute chunk grid), `missing_chunks`. Time axis has an explicit numeric step; a gap is a placeholder (cfdb auto-fill); frames missing from a window are unwritten slots reported in `convert`'s result. No completeness tracking: re-runs are idempotent overwrites.
   - `checks.py` (0.6.0) -- `check_encodable`: refuses values a packed dtype cannot store (cfdb would store them as missing); called by every write path (base writers, `ForecastWriter.put`).
   - `forecast.py` -- the `grid_forecast` rules shared by every source: `(forecast_reference_time, forecast_period, level, y, x)` layout, explicit init step in minutes, lead `units`, `open_target` (path or open handle; remote-backed paths refused), `place_init` (new / backfill / overwrite), completion marker `attrs['complete_inits']`, `forecast_chunk_shape`, and `ForecastWriter` (one lead-span buffered per (variable, level), written once), `missing_chunks` / `init_index` (0.5.0).
   - `thermo.py` -- RH diagnostics (Thompson RSLF from q/t; Clausius-Clapeyron from T/Td). **Relative humidity is a 0-1 fraction everywhere in cfdb** (cfdb-vars >= 0.2.4: precision 0.001, units '1'); the WPS exporter multiplies by 100.
-  - `cli.py` -- Typer CLI with `wrf` (incl. `--forecast`), `era5`, `ifs`, and `cfdb-to-int` (incl. `--init`) commands.
-  - `cfdb_to_int.py` -- cfdb to WPS intermediate file conversion, for `grid` and `grid_forecast` (one init) datasets. Matches variables by canonical stored name (height suffix stripped), handles 4-D surface variables, refuses two candidates for one WPS field, reads chunk-aligned.
+  - `cli.py` -- Typer CLI with `wrf` (incl. `--forecast`), `era5`, `ifs`, `ifs-feed` (0.9.0), and `cfdb-to-int` (incl. `--init`) commands.
+  - `cfdb_to_int.py` -- cfdb to WPS intermediate file conversion, for `grid` and `grid_forecast` (one init) datasets. Matches variables by canonical stored name (height suffix stripped), handles 4-D surface variables, refuses two candidates for one WPS field, reads chunk-aligned. 0.9.0: a model-level mode (`model_level` coordinate: `PRESSURE`/`GHT`/`RH` computed per level by `hybrid.py`, `PSFC = exp(lnsp)`, `sp` never exported), and a variable some table exports that sits on any unrecognised coordinate is refused.
 - `cfdb_ingest/tests/`
   - `test_wrf.py` -- 92 WRF conversion tests using subsetted real data in `tests/data/`
   - `test_era5.py` -- 43 ERA5 conversion tests using synthetic data in `tests/data/era5/`
@@ -49,6 +53,27 @@ uv run pytest cfdb_ingest/tests/test_era5.py::TestConvertSurface::test_2m_variab
   - `create_era5_test_data.py` -- generates synthetic ERA5 test files via h5py
   - `cfdb_ingest/ifs_synthetic.py` (public module, not under tests/) -- generates a synthetic IFS cycle as real GRIB2 (eccodes) with every production quirk (dateline seam, CCSDS, `soilLayer` indices, `sithick` bitmap, 0 h-only orography, accumulated fields); closed-form values exported for assertions. Generated into a session temp dir by the `ifs_cycle_*` fixtures (deterministic, sub-second) -- nothing binary is committed. Public so `ifs-download` can build the same cycles in its tests.
   - `test_ifs.py`, `test_forecast.py`, `test_wrf_forecast.py`, `test_cfdb_to_int.py`, `test_base_helpers.py` -- forecast mode, the exporter (round-trips through `wps_int_reader.py`, a minimal WPS intermediate-format reader), and the shared helpers
+  - `test_ifs_feed.py`, `test_feed_export.py`, `test_hybrid.py` (0.9.0) -- the feed reader (each refusal from a planted fault in the generated files), the model-level export, and the height arithmetic against `data/hybrid_reference.json`: three REAL columns from ECMWF's test delivery with the prototype converter's PRESSURE/HGT/RH (the run that drove the paid-feed WRF test), regenerated by `make_hybrid_reference.py`. The full-level heights have no closed form, so this is what fails a missing alpha or a wrong constant. 28 author mutants of the reader (16), the exporter (4), the seam rule (1) and `hybrid.py` (7), plus the 29 that survived the review arms' mutation runs (ifs-feed-code-1), re-run after new tests: all killed (separately: 6 planted defects against the real-data equivalence gate, 4 silent plants against the open-path A/B).
+
+## 0.9.0 (release note)
+
+**The ECMWF dissemination feed and model levels** (plan `ifs-feed-plan-1`, wrf-forecasts hub, reviewed by Fable 5.2 and
+Sonnet 5.5). New: `IfsFeedIngest` / `cfdb-ingest ifs-feed`, `cfdb_ingest.hybrid`, `cfdb_ingest.ifs_feed_synthetic`, and a
+model-level mode in `cfdb-to-int`. Checked on ECMWF's real test delivery (two cycles, 0-144 h by 3): ingest about 50 s and
+1.9 GB per cycle; the export of every lead equals the prototype converter's 33,320 records within storage bounds fixed
+beforehand (PRESSURE, PSFC, TT and SPECHUMD identical; HGT within 0.002 m), and six planted defects exceed them.
+**Behaviour change for existing users:** `cfdb-to-int` now refuses a dataset in which a variable it exports (e.g.
+`air_temperature`) sits on an unrecognised coordinate; before, it fell into the surface group and the files carried no
+upper air. The open-data path (`IfsIngest`, and `cfdb-to-int` on pressure levels) is byte-identical to 0.8.1, with one
+deliberate exception on every route: **`cfdb-to-int` writes an exact-0.0 `UU`/`VV` as `WIND_ZERO_NUDGE` (1e-6 m/s)**,
+because metgrid's 16-point `oned` mishandles pairs of exact zeros (met_em winds jumped by up to 0.64 m/s on the paid
+test cycle; packed 0.01 m/s winds make thousands of such cells per step, ECMWF's own packing about 21). The module
+tables (`IFS_VARIABLE_MAPPING`, `IFS_SOURCE_UNITS`, ...) are read through properties at call time, so rebinding them
+still takes effect as in 0.8.1. `fc.validate_target` / `validate_spatial` take `level_name` (default `'pressure'`).
+**Code review `ifs-feed-code-1` (Fable 5.2 + Sonnet 5.5)** changed: unmapped feed messages are skipped before any check
+(an extra field, area or stream ECMWF adds can no longer refuse a cycle); NaN winds on model levels are refused; the
+seam tolerance is `ifs_feed.seam_tolerance`; and the tests pin the export's values, the 6-hourly lead subset and every
+reader guard (the 29 surviving mutants re-run: all killed; one, the seam slack between 1.05 and 2, pinned through `seam_tolerance`).
 
 ## 0.8.1 (release note)
 
@@ -128,8 +153,8 @@ and the value of the zero pad rows) and forecast-only kwargs; ERA5's `_block_vim
 branches are now checked against the finite-difference geometry of WPS-placed grids (<= 8.6e-6 rad), not only
 against the circular synthetic companion -- still no real-WRF check, so they still need `static_path`.
 
-**Test counts depend on extras:** the full 429 needs `uv sync --extra ifs --extra archive`; without them
-`test_ifs.py` is skipped at module level and the count is ~40 lower.
+**Test counts depend on extras:** the full 560 (0.9.0; 485 in 0.8.1) needs `uv sync --extra ifs --extra archive`, about
+80 s; without them the IFS and feed tests are skipped at module level and the count is much lower.
 
 ## 0.6.0 (release note)
 

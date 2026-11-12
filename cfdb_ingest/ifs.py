@@ -305,9 +305,9 @@ def check_packed_range(block: np.ndarray, rng: Tuple[float, float], what: str) -
         )
 
 
-def _category(info) -> str:
+def _category(info, level_category: str = 'pl') -> str:
     h = info['height']
-    return 'pl' if h == 'levels' else 'soil' if h == 'soil' else 'sfc'
+    return level_category if h == 'levels' else 'soil' if h == 'soil' else 'sfc'
 
 
 def required_messages(variables: Optional[List[str]] = None) -> Set[Tuple[str, str, bool]]:
@@ -348,6 +348,20 @@ class IfsIngest:
     x_coord_name = 'longitude'
     y_coord_name = 'latitude'
 
+    # Hooks (cfdb-ingest 0.9.0): what a subclass for another IFS product replaces. The open-data values are the
+    # module tables, unchanged, so the open path's output is byte-identical to 0.8.1 (plan ifs-feed-plan-1, step 2).
+    # Properties that read the module tables at call time, so rebinding ``cfdb_ingest.ifs.IFS_SOURCE_UNITS`` (and the
+    # others) still takes effect as in 0.8.1; a subclass overrides them with plain class attributes.
+    variable_mapping = property(lambda self: IFS_VARIABLE_MAPPING)
+    source_units = property(lambda self: IFS_SOURCE_UNITS)
+    transforms = property(lambda self: _TRANSFORMS)
+    stack_transforms = property(lambda self: _STACK_TRANSFORMS)
+    level_category = 'pl'  # the catalogue category of 'levels' rows
+    level_coord_name = 'pressure'
+    # Sources present at one step only and broadcast to every lead, PER SOURCE (not per mapping row): a missing
+    # per-lead source in a row that also reads one of these is still refused (review ifs-feed-plan-1, finding 2).
+    invariant_sources = frozenset()
+
     def __init__(self, input_paths: Union[str, pathlib.Path, List[Union[str, pathlib.Path]]]):
         _require_eccodes()
         if isinstance(input_paths, (str, pathlib.Path)):
@@ -384,24 +398,10 @@ class IfsIngest:
                     try:
                         short = ec.codes_get(h, 'shortName')
                         level_type = ec.codes_get(h, 'typeOfLevel')
-                        mapped = short in IFS_SOURCE_UNITS
-                        if level_type in _CATEGORY:
-                            cat = _CATEGORY[level_type]
-                        elif level_type in _SURFACE_LEVEL_TYPES or not mapped:
-                            cat = 'sfc'
-                        else:
-                            raise ValueError(
-                                f'{path.name}: {short} is on level type {level_type!r}, which IfsIngest does not '
-                                f'know how to place (expected one of {list(_CATEGORY) + list(_SURFACE_LEVEL_TYPES)}); '
-                                f'refusing rather than guessing'
-                            )
+                        mapped = short in self.source_units
+                        cat = self._classify(short, level_type, mapped, path)
                         if mapped:
-                            units = ec.codes_get(h, 'units')
-                            if units != IFS_SOURCE_UNITS[short]:
-                                raise ValueError(
-                                    f'{path.name}: {short} is in {units!r}, the mapping expects {IFS_SOURCE_UNITS[short]!r} '
-                                    f'(paramId {ec.codes_get(h, "paramId")}); refusing rather than mis-scaling'
-                                )
+                            self._check_units(ec, h, short, path)
                         level = float(ec.codes_get(h, 'level')) if cat != 'sfc' else 0.0
                         step = int(ec.codes_get(h, 'endStep'))
                         offset = int(ec.codes_get(h, 'offset'))
@@ -467,10 +467,33 @@ class IfsIngest:
         self.pressure_levels = np.array(sorted(lev * 100.0 for lev in t_levels), dtype='float64')  # Pa ascending
 
         self.variables = {}
-        for key, info in IFS_VARIABLE_MAPPING.items():
-            cat = _category(info)
+        for key, info in self.variable_mapping.items():
+            cat = self._row_category(info)
             if all((sv, cat) in catalog for sv in info['source_vars']):
                 self.variables[key] = info
+
+    def _classify(self, short: str, level_type: str, mapped: bool, path) -> str:
+        """The catalogue category of one message: 'pl', 'soil' or 'sfc'; a mapped source on an unknown level type is refused."""
+        if level_type in _CATEGORY:
+            return _CATEGORY[level_type]
+        if level_type in _SURFACE_LEVEL_TYPES or not mapped:
+            return 'sfc'
+        raise ValueError(
+            f'{path.name}: {short} is on level type {level_type!r}, which IfsIngest does not '
+            f'know how to place (expected one of {list(_CATEGORY) + list(_SURFACE_LEVEL_TYPES)}); '
+            f'refusing rather than guessing'
+        )
+
+    def _check_units(self, ec, h, short: str, path) -> None:
+        units = ec.codes_get(h, 'units')
+        if units != self.source_units[short]:
+            raise ValueError(
+                f'{path.name}: {short} is in {units!r}, the mapping expects {self.source_units[short]!r} '
+                f'(paramId {ec.codes_get(h, "paramId")}); refusing rather than mis-scaling'
+            )
+
+    def _row_category(self, info) -> str:
+        return _category(info, self.level_category)
 
     # ------------------------------------------------------------------ helpers
 
@@ -529,7 +552,7 @@ class IfsIngest:
 
     def _read_block(self, info: dict, level: float, leads: np.ndarray, ii, jj) -> np.ndarray:
         """(n_lead, ny, nx) float32 for one mapping entry at one level, transform applied."""
-        cat = _category(info)
+        cat = self._row_category(info)
         transform = info.get('transform')
         invariant = bool(info.get('invariant'))
         level_pa = level * 100.0 if cat == 'pl' else None
@@ -537,18 +560,43 @@ class IfsIngest:
         for i, step in enumerate(leads):
             src = {}
             for sv in info['source_vars']:
-                s = self._source_step(sv, cat, level, int(step), invariant)
+                s = self._source_step(sv, cat, level, int(step), invariant or sv in self.invariant_sources)
                 src[sv] = self._clip(self._read_field(sv, cat, level, s), ii, jj)
-            if transform is None or transform in _STACK_TRANSFORMS:
+            if transform is None or transform in self.stack_transforms:
                 field = next(iter(src.values()))
             else:
-                field = _TRANSFORMS[transform](src, level_pa)
+                field = self.transforms[transform](src, level_pa)
             if out is None:
                 out = np.empty((len(leads),) + field.shape, dtype='float32')
             out[i] = field
-        if transform in _STACK_TRANSFORMS:
-            out = _TRANSFORMS[transform](out, np.asarray(leads, dtype='float64')).astype('float32')
+        if transform in self.stack_transforms:
+            out = self.transforms[transform](out, np.asarray(leads, dtype='float64')).astype('float32')
         return out
+
+    # ------------------------------------------------------------------ vertical-coordinate hooks
+
+    def _check_ready(self, var_keys: List[str], leads: np.ndarray) -> None:
+        """Before any write: the cycle holds every message the selected rows need (open data: checked as it reads)."""
+
+    def _select_levels(self, target_levels: Optional[List[float]]) -> np.ndarray:
+        """The level coordinate's values for this convert: the native pressure levels (Pa), or a subset of them."""
+        if target_levels is None:
+            return self.pressure_levels
+        wanted = np.array(sorted(float(v) for v in target_levels))
+        missing = [v for v in wanted if not np.isclose(self.pressure_levels, v).any()]
+        if missing:
+            raise ValueError(f'target_levels {missing} Pa are not native IFS levels {self.pressure_levels.tolist()}')
+        return wanted
+
+    def _level_keys(self, levels: np.ndarray) -> np.ndarray:
+        """Catalogue keys of the stored levels (pressure levels are catalogued in hPa)."""
+        return levels / 100.0
+
+    def _create_level_coord(self, ds, levels: np.ndarray) -> None:
+        ds.create.coord.pressure(data=levels)
+
+    def _validate_level_coord(self, ds) -> None:
+        """Extra checks of an existing target's level coordinate on append (its values are checked by validate_target)."""
 
     # ------------------------------------------------------------------ pass 2: convert
 
@@ -598,17 +646,9 @@ class IfsIngest:
         if leads.size == 0:
             raise ValueError('no leads selected')
         fc.lead_step(leads)
+        self._check_ready(var_keys, leads)
 
-        if target_levels is not None:
-            wanted = np.array(sorted(float(v) for v in target_levels))
-            missing = [v for v in wanted if not np.isclose(self.pressure_levels, v).any()]
-            if missing:
-                raise ValueError(
-                    f'target_levels {missing} Pa are not native IFS levels {self.pressure_levels.tolist()}'
-                )
-            levels_pa = wanted
-        else:
-            levels_pa = self.pressure_levels
+        levels_pa = self._select_levels(target_levels)  # the stored level coordinate's values (open data: Pa)
 
         ii, jj, lon_out, lat_out = self._bbox_selection(bbox)
         ny, nx = len(lat_out), len(lon_out)
@@ -627,7 +667,7 @@ class IfsIngest:
                 ds.create.coord.lat(data=lat_out, step=True)
                 ds.create.coord.lon(data=lon_out, step=True)
                 if has_levels:
-                    ds.create.coord.pressure(data=levels_pa)
+                    self._create_level_coord(ds, levels_pa)
                 if has_soil:
                     ds.create.coord.depth(data=self.soil_depths, axis=None)
                 for h in sorted(fixed_heights):
@@ -647,7 +687,10 @@ class IfsIngest:
                     levels=levels_pa if has_levels else None,
                     depths=self.soil_depths if has_soil else None,
                     crs=self.crs,
+                    level_name=self.level_coord_name,
                 )
+                if has_levels:
+                    self._validate_level_coord(ds)
                 placed = fc.place_init(ds, self.init, step_minutes=int(ds[fc.FRT].step or 360), overwrite=overwrite)
                 fc.append_history(
                     ds,
@@ -678,7 +721,7 @@ class IfsIngest:
 
             # every coordinate exists before the first data variable (cfdb creation order rule)
             for stored_name, keys in level_vars.items():
-                _write(stored_name, (fc.FRT, fc.LEAD, 'pressure', 'latitude', 'longitude'), keys, levels_pa / 100.0)
+                _write(stored_name, (fc.FRT, fc.LEAD, self.level_coord_name, 'latitude', 'longitude'), keys, self._level_keys(levels_pa))
             for stored_name, (h, keys) in surface_vars.items():
                 _write(stored_name, (fc.FRT, fc.LEAD, f'height_{int(h)}m', 'latitude', 'longitude'), keys, [0.0])
             for stored_name, keys in soil_vars.items():

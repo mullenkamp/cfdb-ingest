@@ -26,6 +26,7 @@ import re
 
 from cfdb_ingest.era5 import ERA5_VARIABLE_MAPPING
 from cfdb_ingest.ifs import IFS_VARIABLE_MAPPING
+from cfdb_ingest.ifs_feed import IFS_FEED_VARIABLE_MAPPING
 from cfdb_ingest.wrf import WRF_PLEV_VARIABLE_MAPPING, WRF_VARIABLE_MAPPING
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -36,6 +37,7 @@ SOURCES = {
     'WRF pressure levels': (WRF_PLEV_VARIABLE_MAPPING, DOCS / 'wrf-plevel-variables.md'),
     'ERA5': (ERA5_VARIABLE_MAPPING, DOCS / 'era5-variables.md'),
     'IFS': (IFS_VARIABLE_MAPPING, DOCS / 'ifs-variables.md'),
+    'IFS feed': (IFS_FEED_VARIABLE_MAPPING, DOCS / 'ifs-feed-variables.md'),
 }
 
 # First two cells of a table row: | `KEY` | `cfdb_name` | ...
