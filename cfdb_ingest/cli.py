@@ -177,7 +177,7 @@ def ifs(
 
 @app.command(name='ifs-feed')
 def ifs_feed(
-    input_paths: Annotated[List[Path], typer.Argument(help="One cycle's dissemination-feed files (the an file and the fc steps of one lead axis), or a directory of hwh_* files.")],
+    input_paths: Annotated[List[Path], typer.Argument(help="One cycle's dissemination-feed files (the an file and the fc steps of one lead axis), or a directory of them (hwh_* or LEGACY A1D… names).")],
     target: Annotated[Path, typer.Argument(help="Output cfdb path (created, or appended to).")],
     variables: Annotated[Optional[str], typer.Option("--variables", "-v", help="Comma-separated mapping keys, GRIB shortNames or cfdb names; default the WRF-forcing set, every row of which must be present.")] = None,
     max_lead_hours: Annotated[Optional[int], typer.Option("--max-lead-hours", help="Drop leads beyond this.")] = None,

@@ -82,5 +82,6 @@ nav:
         - ERA5 Variables: reference/era5-variables.md
         - IFS Variables: reference/ifs-variables.md
         - IFS Feed Variables: reference/ifs-feed-variables.md
+        - IFS Feed Raw Variables: reference/ifs-feed-raw-variables.md
         - API: reference/cfdb_ingest.md
     - Development: development.md

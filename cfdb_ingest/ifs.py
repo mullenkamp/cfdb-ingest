@@ -362,6 +362,11 @@ class IfsIngest:
     # per-lead source in a row that also reads one of these is still refused (review ifs-feed-plan-1, finding 2).
     invariant_sources = frozenset()
 
+    @staticmethod
+    def _accept_file(path: pathlib.Path) -> bool:
+        """Whether a file a directory input's glob found is one to read (subclasses narrow it)."""
+        return True
+
     def __init__(self, input_paths: Union[str, pathlib.Path, List[Union[str, pathlib.Path]]]):
         _require_eccodes()
         if isinstance(input_paths, (str, pathlib.Path)):
@@ -370,7 +375,9 @@ class IfsIngest:
         for p in input_paths:
             p = pathlib.Path(p)
             if p.is_dir():
-                paths.extend(sorted(p.glob(self.file_glob_pattern)))
+                patterns = (self.file_glob_pattern,) if isinstance(self.file_glob_pattern, str) else self.file_glob_pattern
+                for pattern in patterns:
+                    paths.extend(sorted(q for q in p.glob(pattern) if q.is_file() and self._accept_file(q)))
             elif p.exists():
                 paths.append(p)
             else:

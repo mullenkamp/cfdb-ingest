@@ -1,5 +1,7 @@
 """
-ECMWF IFS dissemination feed (the files ECMWF pushes per step, ``hwh_<feed>_…``) -> cfdb ``grid_forecast``.
+ECMWF IFS dissemination feed (the files ECMWF pushes per step, named ``hwh_<feed>_…`` or LEGACY ``A1D…``) -> cfdb
+``grid_forecast``: ``IfsFeedIngest`` for the WRF-forcing dataset, ``IfsFeedRawIngest`` for the raw single-level
+datasets (every single-level field as delivered).
 
 One ``IfsFeedIngest`` handles ONE cycle's files for ONE regular lead axis (for the WRF forcing dataset: the ``an``
 file plus the ``fc`` steps 0-144 by 3). It is ``IfsIngest`` with the feed's own index; the archive layout, writer,
@@ -24,6 +26,7 @@ Encoding facts it relies on (measured on ECMWF's test delivery, 2026-11-04 cycle
 Requires the ``ifs`` extra: ``pip install 'cfdb-ingest[ifs]'``.
 """
 
+import collections
 import datetime
 import re
 from typing import List, Optional
@@ -119,6 +122,94 @@ for _k in ('U10', 'V10', 'U100', 'V100'):  # the surface winds feed metgrid too 
     IFS_FEED_VARIABLE_MAPPING[_k]['dtype'] = 'float32'
 IFS_FEED_WPS_KEYS = list(IFS_FEED_VARIABLE_MAPPING)
 
+# ---------------------------------------------------------------------- the raw single-level datasets
+# Every single-level field of the order (35 per forecast step; soil folds into two variables, so 29 rows), stored as
+# delivered: float32, ECMWF units, accumulations as accumulations from step 0, no transform, no mask, and the step-0
+# placeholders of mx2t/mn2t (0 K) kept as they arrive. One dataset per cadence, so each holds one window length.
+# Plan ifs-feed-raw-plan-1 (wrf-forecasts planning/ifs-feed-raw-plan.md). Units, paramIds, names and level types were
+# read from the regular delivery of 2026-11-12 12z.
+
+# (short, height m or 'soil', kind, paramId(s), long name). kind: instant | accum (from step 0) | max | min (over the
+# window ending at the lead). Soil rows carry the four layers' paramIds.
+_RAW_FIELDS = (
+    ('2t', 2.0, 'instant', 167, '2 metre temperature'),
+    ('2d', 2.0, 'instant', 168, '2 metre dewpoint temperature'),
+    ('mx2t', 2.0, 'max', 201, 'Maximum temperature at 2 metres since previous post-processing'),
+    ('mn2t', 2.0, 'min', 202, 'Minimum temperature at 2 metres since previous post-processing'),
+    ('10u', 10.0, 'instant', 165, '10 metre U wind component'),
+    ('10v', 10.0, 'instant', 166, '10 metre V wind component'),
+    ('100u', 100.0, 'instant', 228246, '100 metre U wind component'),
+    ('100v', 100.0, 'instant', 228247, '100 metre V wind component'),
+    ('msl', 0.0, 'instant', 151, 'Mean sea level pressure'),
+    ('sp', 0.0, 'instant', 134, 'Surface pressure'),
+    ('skt', 0.0, 'instant', 235, 'Skin temperature'),
+    ('sst', 0.0, 'instant', 34, 'Sea surface temperature'),
+    ('ci', 0.0, 'instant', 31, 'Sea ice area fraction'),
+    ('sd', 0.0, 'instant', 141, 'Snow depth'),
+    ('rsn', 0.0, 'instant', 33, 'Snow density'),
+    ('tcc', 0.0, 'instant', 164, 'Total cloud cover'),
+    ('tcwv', 0.0, 'instant', 137, 'Total column vertically-integrated water vapour'),
+    ('mucape', 0.0, 'instant', 228235, 'Most-unstable CAPE'),
+    ('tp', 0.0, 'accum', 228, 'Total precipitation'),
+    ('cp', 0.0, 'accum', 143, 'Convective precipitation'),
+    ('sf', 0.0, 'accum', 144, 'Snowfall'),
+    ('e', 0.0, 'accum', 182, 'Evaporation'),
+    ('pev', 0.0, 'accum', 228251, 'Potential evaporation'),
+    ('ssrd', 0.0, 'accum', 169, 'Surface short-wave (solar) radiation downwards'),
+    ('strd', 0.0, 'accum', 175, 'Surface long-wave (thermal) radiation downwards'),
+    ('ssr', 0.0, 'accum', 176, 'Surface net short-wave (solar) radiation'),
+    ('str', 0.0, 'accum', 177, 'Surface net long-wave (thermal) radiation'),
+    ('stl', 'soil', 'instant', (139, 170, 183, 236), 'Soil temperature levels 1-4'),
+    ('swvl', 'soil', 'instant', (39, 40, 41, 42), 'Volumetric soil water layers 1-4'),
+)
+RAW_NEW_UNITS = {
+    'tcc': '(0 - 1)', 'cp': 'm', 'pev': 'm', 'sf': 'm of water equivalent', 'e': 'm of water equivalent',
+    'ssr': 'J m**-2', 'str': 'J m**-2', 'mx2t': 'K', 'mn2t': 'K',
+}
+# The raw reader's own units table. FEED_SOURCE_UNITS (the WRF reader's) is NOT extended: a name in it is catalogued
+# and checked by the WRF reader, so a units change in a field WRF never reads would refuse the WRF cycle (review
+# ifs-feed-raw-plan-1, finding 9). The model-level names are left out, so the raw reader never catalogues them.
+RAW_SOURCE_UNITS = {
+    **{f[0]: FEED_SOURCE_UNITS[f[0]] for f in _RAW_FIELDS if f[0] in FEED_SOURCE_UNITS},
+    **RAW_NEW_UNITS,
+}
+# ``unmapped`` counts by PLACEMENT, not by name (review ifs-feed-raw-code-1): a message a reader does not catalogue is
+# counted unless the other reader stores it there. The WRF reader leaves the single-level fields to the raw datasets;
+# the raw reader leaves the hybrid-level t/q/u/v/lnsp/z to the WRF dataset. Anything else -- a new field, a known name
+# on another level type or at a step no WRF dataset reads, a second field in the an file -- is stored nowhere, so its
+# raw file cannot be deleted. (A model-level message at a step the WRF dataset does not hold is the WRF reader's to see
+# only if it is given that file; the prune's coverage check is the backstop.)
+MODEL_LEVEL_HOME = frozenset(MODEL_LEVEL_SOURCES) | frozenset(LEVEL1_SOURCES)
+WINDOW_SOURCES = ('mx2t', 'mn2t')
+ACCUM_SOURCES = tuple(f[0] for f in _RAW_FIELDS if f[2] == 'accum')
+_RAW_KIND_COMMENT = {
+    'instant': 'The value at the lead, as ECMWF delivers it.',
+    'accum': 'Accumulated from the start of the forecast (step 0), as ECMWF delivers it: difference two leads for the '
+    'amount over the interval between them.',
+    'max': "The maximum over the window ending at the lead (the dataset attribute window_hours), as ECMWF delivers it. "
+    "Where the leads start at 0 (the hourly dataset), lead 0 holds ECMWF's placeholder 0 K, not a maximum.",
+    'min': "The minimum over the window ending at the lead (the dataset attribute window_hours), as ECMWF delivers it. "
+    "Where the leads start at 0 (the hourly dataset), lead 0 holds ECMWF's placeholder 0 K, not a minimum.",
+}
+
+
+def _raw_row(short, height, kind, param_id, long_name) -> dict:
+    attrs = {
+        'long_name': long_name,
+        'units': RAW_SOURCE_UNITS[short],
+        'ecmwf_short_name': f'{short}1-4' if height == 'soil' else short,
+        'ecmwf_param_id': list(param_id) if isinstance(param_id, tuple) else param_id,
+        'comment': _RAW_KIND_COMMENT[kind] + (' Values over land are kept (no mask).' if short == 'sst' else ''),
+    }
+    return {'cfdb_name': f'ifs_{short}', 'source_vars': [short], 'transform': None, 'height': height,
+            'dtype': 'float32', 'attrs': attrs}
+
+
+# Keys are the upper-cased stored names (IFS_2T -> ifs_2t). The ``ifs_`` names lie outside cfdb-vars, so no template
+# attrs (units, standard_name) leak in.
+IFS_FEED_RAW_MAPPING = {f'IFS_{f[0].upper()}': _raw_row(*f) for f in _RAW_FIELDS}
+IFS_FEED_RAW_KEYS = list(IFS_FEED_RAW_MAPPING)
+
 
 def quantisation_step(binary_scale: int, decimal_scale: int, bits_per_value: int) -> float:
     """One packing step of a ``grid_simple`` / ``grid_ccsds`` message, ``2**E * 10**-D``; 0 for a constant message
@@ -141,11 +232,16 @@ class IfsFeedIngest(IfsIngest):
     Parameters
     ----------
     input_paths : str, Path, or list
-        The cycle's files (or a directory of ``hwh_*`` files): for the WRF dataset, the ``an`` file and the
-        3-hourly ``fc`` steps. All messages must share one init and one run fingerprint.
+        The cycle's files (or a directory of them, named by either of ECMWF's templates: ``hwh_<feed>_…`` or the
+        LEGACY ``A1D…``): for the WRF dataset, the ``an`` file and the 3-hourly ``fc`` steps. All messages must share
+        one init and one run fingerprint.
+
+    After indexing, ``unmapped`` counts the messages that no feed reader maps, as ``{(shortName, typeOfLevel): n}``.
     """
 
-    file_glob_pattern = 'hwh_*'
+    # ECMWF's two name templates. ECMWF: hwh_<feed>_...; LEGACY, exactly 20 characters:
+    # <feed 2><stream 1><base MMDDHHmm><valid MMDDHHmm><exp 1> (so a sibling such as <name>.meta.json is not matched)
+    file_glob_pattern = ('hwh_*', '[A-Z][A-Z0-9][A-Z]' + '[0-9]' * 17)
     variable_mapping = IFS_FEED_VARIABLE_MAPPING
     source_units = FEED_SOURCE_UNITS
     transforms = FEED_TRANSFORMS
@@ -153,6 +249,16 @@ class IfsFeedIngest(IfsIngest):
     level_category = 'ml'
     level_coord_name = MODEL_LEVEL_COORD
     invariant_sources = frozenset({'lsm'})
+
+    @staticmethod
+    def _accept_file(path) -> bool:
+        """A directory input takes ECMWF's names only: they carry no '.', which a download cache's ``<name>.meta.json``
+        or ``<name>.part`` does."""
+        return '.' not in path.name
+
+    def _stored_elsewhere(self, short, level_type, name, cat) -> bool:
+        """True when a message this (WRF) reader skips is a raw dataset's: a single-level field the raw reader maps."""
+        return level_type != 'hybrid' and name in RAW_SOURCE_UNITS and cat in ('sfc', 'soil')
 
     # ------------------------------------------------------------------ pass 1: headers
 
@@ -162,6 +268,7 @@ class IfsFeedIngest(IfsIngest):
         inits, grids = set(), {}
         fingerprint = pv = None
         file_kinds = {}  # file name -> {(dataType, step)}: what each file holds, for a caller to check against its name
+        self._unmapped = collections.Counter()
         for path in self.input_paths:
             with open(path, 'rb') as f:
                 while True:
@@ -222,6 +329,7 @@ class IfsFeedIngest(IfsIngest):
         )
         self.fingerprint = dict(zip(FINGERPRINT_KEYS, fingerprint))
         self.file_kinds = file_kinds
+        self.unmapped = dict(self._unmapped)
         self.pv = None if pv is None else np.asarray(pv, dtype='float64')
         self._catalog = catalog
 
@@ -265,6 +373,8 @@ class IfsFeedIngest(IfsIngest):
         short, level_type, level = g('shortName'), g('typeOfLevel'), int(g('level'))
         name, cat, lev = self._place(short, level_type, level, path)
         if name is None or name not in self.source_units:
+            if self._stored_elsewhere(short, level_type, name, cat) is False:
+                self._unmapped[(short, level_type)] += 1
             return None
         data_type = g('dataType')
         if data_type == 'an':
@@ -293,6 +403,8 @@ class IfsFeedIngest(IfsIngest):
             'cat': cat,
             'level': lev,
             'step': int(g('endStep')),
+            'step_range': str(g('stepRange')),
+            'step_type': str(g('stepType')),
             'offset': int(g('offset')),
             'date': int(g('dataDate')),
             'time': int(g('dataTime')),
@@ -460,3 +572,97 @@ class IfsFeedIngest(IfsIngest):
             'history': f'{datetime.datetime.now(datetime.timezone.utc).isoformat()} created by cfdb-ingest IfsFeedIngest',
             'source_files': [p.name for p in self.input_paths],
         }
+
+
+class IfsFeedRawIngest(IfsFeedIngest):
+    """
+    Ingest one cycle's single-level fields AS DELIVERED into a raw ``grid_forecast`` dataset (one per cadence:
+    steps 0-90 hourly, 93-144 3-hourly, 150-360 6-hourly).
+
+    Every row of ``IFS_FEED_RAW_MAPPING`` stores ``float32(decoded value)`` with no transform, so the dataset is the
+    lossless home of those messages (the model-level messages' home is the WRF dataset). The ``an`` file is not read.
+
+    Parameters
+    ----------
+    input_paths : str, Path, or list
+        The cycle's ``fc`` files of ONE cadence.
+    window_hours : int or None
+        The length of the ``mx2t``/``mn2t`` windows: every window message's ``stepRange`` must read
+        ``'<s - window_hours>-<s>'``, and step 0 ``'0'``. None takes the spacing of the leads (two or more leads
+        needed). Checked within this cycle only: the caller keeps it equal to the lead spacing, and an append is not
+        compared with the target's ``window_hours`` attr (ifs-feed passes its dataset's fixed lead step).
+    """
+
+    variable_mapping = IFS_FEED_RAW_MAPPING
+    source_units = RAW_SOURCE_UNITS
+    invariant_sources = frozenset()
+
+    def __init__(self, input_paths, window_hours: Optional[int] = None):
+        self.window_hours = window_hours
+        super().__init__(input_paths)
+
+    def _stored_elsewhere(self, short, level_type, name, cat) -> bool:
+        """True when a message this (raw) reader skips is the WRF dataset's: t/q/u/v on hybrid levels, lnsp/z on 1."""
+        return level_type == 'hybrid' and short in MODEL_LEVEL_HOME
+
+    def _index_messages(self):
+        self._windows, self._accums = [], []
+        super()._index_messages()
+        self._check_windows()
+        self._check_accumulations()
+
+    def _header(self, ec, h, path) -> dict | None:
+        rec = super()._header(ec, h, path)
+        if rec is not None and rec['short'] in WINDOW_SOURCES:
+            self._windows.append((path.name, rec['short'], rec['step'], rec['step_range']))
+        if rec is not None and rec['short'] in ACCUM_SOURCES:
+            self._accums.append((path.name, rec['short'], rec['step'], rec['step_range'], rec['step_type']))
+        return rec
+
+    def _check_accumulations(self) -> None:
+        """The accumulation rows are stored as 'accumulated from step 0'. ECMWF encodes those (GRIB1, today) as an
+        instant step equal to the lead; an explicit accumulation from 0 (stepType 'accum', stepRange '0-<step>') says
+        the same. Anything else -- an accumulation over an interval -- would make the stored attrs false, so it is
+        refused (review ifs-feed-raw-code-1)."""
+        for name, short, step, step_range, step_type in self._accums:
+            from_0 = (step_type == 'instant' and step_range == str(step)) or (step_type == 'accum' and step_range in (f'0-{step}', str(step)))
+            if not from_0:
+                raise ValueError(
+                    f'{name}: {short} at step {step} is stepType {step_type!r}, stepRange {step_range!r}; this dataset '
+                    f"stores accumulations from step 0 (stepRange {str(step)!r} or '0-{step}')"
+                )
+
+    def _check_windows(self) -> None:
+        """Each window message covers exactly the lead spacing: read from ``stepRange``, never from P1/P2 (their units
+        change with the step: at 360 h they are 118/120 in 3-hour units)."""
+        if self.window_hours is None:
+            spacing = np.unique(np.diff(self.leads))
+            if spacing.size != 1:
+                raise ValueError(f'cannot infer the window length from leads {self.leads.tolist()}; pass window_hours')
+            self.window_hours = int(spacing[0])
+        w = int(self.window_hours)
+        for name, short, step, step_range in self._windows:
+            if step and step < w:
+                raise ValueError(f'{name}: {short} at step {step} cannot hold a {w} h window ending there; the steps of '
+                                 f'this dataset are not {w}-hourly')
+            want = '0' if step == 0 else f'{step - w}-{step}'
+            if step_range != want:
+                raise ValueError(
+                    f'{name}: {short} at step {step} covers stepRange {step_range!r}, this dataset expects {want!r} '
+                    f'({w} h windows); a dataset holds one window length'
+                )
+
+    def _dataset_attrs(self) -> dict:
+        attrs = super()._dataset_attrs()
+        attrs['source'] = (
+            f'ECMWF IFS (oper, {float(self._grid["iDirectionIncrementInDegrees"]):g} deg), single-level fields as '
+            'delivered, ECMWF dissemination, CC-BY-4.0 -- https://www.ecmwf.int/en/forecasts/accessing-forecasts'
+        )
+        attrs['history'] = attrs['history'].replace('IfsFeedIngest', 'IfsFeedRawIngest')
+        attrs['window_hours'] = int(self.window_hours)
+        attrs['comment'] = (
+            'Every single-level field of the cycle as ECMWF delivers it: float32 of the decoded GRIB value, ECMWF units, '
+            'accumulations from step 0, no transform and no mask. The east copy of the 180 deg column is dropped (the '
+            'two copies agree within one packing step). GRIB headers (packing, generatingProcessIdentifier) are not kept.'
+        )
+        return attrs

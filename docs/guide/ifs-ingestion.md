@@ -119,8 +119,9 @@ writes `IFS:2026-09-13_00`, `IFS:2026-09-13_03`, ... for `metgrid.exe` -- see [W
 
 ## The dissemination feed (`IfsFeedIngest`)
 
-ECMWF's paid dissemination pushes one file per forecast step (`hwh_<feed>_..._<step>h`, no extension), plus one
-`an` file per cycle holding the land-sea mask. `IfsFeedIngest` (`cfdb_ingest/ifs_feed.py`) reads them into the same
+ECMWF's paid dissemination pushes one file per forecast step, plus one `an` file per cycle holding the land-sea mask.
+Files are named by one of ECMWF's two templates, both without an extension: `hwh_<feed>_..._<step>h`, or the LEGACY
+`A1D<base MMDDHHmm><valid MMDDHHmm>1` (a directory input finds both). `IfsFeedIngest` (`cfdb_ingest/ifs_feed.py`) reads them into the same
 `grid_forecast` layout, with model levels instead of pressure levels:
 
 ```python
@@ -151,4 +152,25 @@ What it handles, and refuses rather than guesses:
 
 Variables: [IFS feed variables](../reference/ifs-feed-variables.md). Fixtures: `cfdb_ingest.ifs_feed_synthetic`
 builds a cycle the way ECMWF builds the real files (both editions, both areas, interleaved messages, real L137
-coefficients).
+coefficients). After indexing, `unmapped` counts the messages that no feed dataset stores, by placement: a field ECMWF added, a
+known name on another level type, or a second field in the `an` file. A directory input skips names containing `.`
+(a download cache's `.meta.json` / `.part` siblings).
+
+### Raw single-level datasets (`IfsFeedRawIngest`)
+
+`IfsFeedRawIngest` stores every single-level field of a cycle's `fc` files as delivered: float32 of the decoded value,
+ECMWF units, accumulations from step 0, no transform and no mask. It is the lossless home of those messages, so that
+the raw files can be deleted; the model-level messages' home is the WRF dataset above. One dataset per cadence, because
+`mx2t` / `mn2t` cover the step spacing ("since previous post-processing"):
+
+```python
+from cfdb_ingest import IfsFeedRawIngest
+from cfdb_ingest.ifs_feed import IFS_FEED_RAW_KEYS
+
+IfsFeedRawIngest(fc_files_0_to_90, window_hours=1).convert('nz_paid_0p1_sfc_1h.cfdb', variables=IFS_FEED_RAW_KEYS)
+```
+
+Every `mx2t` / `mn2t` message's `stepRange` must cover exactly `window_hours` (step 0 reads `'0'`), and every
+accumulation must be encoded as accumulated from step 0, or the cycle is refused. The WRF dataset stores `z` as terrain
+height (`z / g`), so it is the one model-level field not kept bit for bit. Its units table is its own: the WRF reader's is not extended, so a change to a field WRF never reads cannot
+refuse the WRF cycle. Variables: [IFS feed raw variables](../reference/ifs-feed-raw-variables.md).

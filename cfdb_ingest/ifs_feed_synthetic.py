@@ -23,7 +23,13 @@ Fields are closed forms of (lat, lon, step, level) so tests can check values. Gr
 ``faults`` plants one defect for refusal tests: ``('drop', short, step, area)`` (area 'W', 'E' or None for both),
 ``('seam', kelvin)`` (shift the east copy of the 180 column of ``t`` at the last step by that much), ``('pv', step)`` (perturb
 one message's coefficients), ``('stl_level', 2, 28)`` (file stl2 at 28 cm), ``('an', '2t')`` (deliver 2t as an
-analysis), ``('expver', step)`` (another run's expver on one message).
+analysis), ``('expver', step)`` (another run's expver on one message), ``('window', step, hours[, short])``
+(``mx2t``/``mn2t``, or only ``short``, at that step over another window), ``('accum_range', short, step[, start])`` (an explicit accumulation from ``start``; default
+the last hour, not step 0), ``('an_extra', short)`` (a second, unmapped field in the ``an`` file).
+
+The full order's other surface fields (``cp``, ``sf``, ``e``, ``pev``, ``ssr``, ``str``, ``tcc``, and ``mx2t``/``mn2t``
+with the order's windows and step-0 placeholder) are in every step, and model levels only in the 3-hourly steps to
+144 h, as on the real files.
 """
 
 import pathlib
@@ -93,15 +99,46 @@ SFC = {
     'skt': lambda la, lo, s: 286.0 + 0.3 * (la + 41.0),
     'sst': lambda la, lo, s: 287.0 + 0.25 * (la + 41.0) + 0.002 * s,  # values over land too, no bitmap
     'sd': lambda la, lo, s: np.where(terrain(la, lo) > 1500.0, 0.05, 0.0),
-    'rsn': lambda la, lo, s: 250.0 + 0.0 * la,
+    'rsn': lambda la, lo, s: 250.0 + 0.5 * (la + 41.0) + 0.2 * (lo - 170.0),
     'tp': lambda la, lo, s: 0.0004 * s * (1.0 + np.cos(np.radians(lo * 7.0)) ** 2),
     'ssrd': lambda la, lo, s: 2.0e6 * s * (1.0 + 0.1 * np.cos(np.radians(la * 3.0))),
-    'strd': lambda la, lo, s: 1.1e6 * s + 0.0 * la,
+    'strd': lambda la, lo, s: 1.1e6 * s * (1.0 + 0.01 * (la + 41.0)),
     'tcwv': lambda la, lo, s: 20.0 + 5.0 * np.sin(np.radians(la * 4.0)),
     'ci': lambda la, lo, s: 0.0 * la,
-    'tcc': lambda la, lo, s: 0.5 + 0.0 * la,  # not mapped: must be ignored
+    'tcc': lambda la, lo, s: 0.5 + 0.01 * (la + 41.0) + 0.005 * (lo - 170.0),  # not in the WRF mapping: the WRF reader must ignore it
+    # the rest of the order (the raw datasets; the WRF reader ignores them too)
+    'cp': lambda la, lo, s: 0.0001 * s * (1.0 + np.sin(np.radians(la * 7.0)) ** 2),
+    'sf': lambda la, lo, s: 0.00002 * s * (1.0 + np.cos(np.radians(lo * 11.0)) ** 2) * (la < -38.0),
+    'e': lambda la, lo, s: -0.00005 * s * (1.0 + 0.1 * np.cos(np.radians(lo * 3.0))),  # negative by convention
+    'pev': lambda la, lo, s: -0.0001 * s * (1.0 + 0.02 * (la + 41.0)),
+    'ssr': lambda la, lo, s: 1.6e6 * s * (1.0 + 0.1 * np.cos(np.radians(la * 3.0))),
+    'str': lambda la, lo, s: -2.5e5 * s * (1.0 + 0.01 * (lo - 170.0)),  # negative by convention
 }
-ACCUMULATED = ('tp', 'ssrd', 'strd')
+ACCUMULATED = ('tp', 'ssrd', 'strd', 'cp', 'sf', 'e', 'pev', 'ssr', 'str')
+# mx2t / mn2t: "since previous post-processing", so the window follows the order's step list (1 h to 90 h, 3 h to
+# 144 h, 6 h after), and step 0 is ECMWF's placeholder 0 K with stepRange '0' (as on the real files)
+WINDOWED = {
+    'mx2t': lambda la, lo, s: 287.0 + 0.3 * (la + 41.0) - 0.0065 * terrain(la, lo) + 0.05 * s,
+    'mn2t': lambda la, lo, s: 283.0 + 0.3 * (la + 41.0) - 0.0065 * terrain(la, lo) + 0.05 * s,
+}
+
+
+def window_hours(step: int) -> int:
+    """The order's window for ``mx2t``/``mn2t`` at ``step``: 1 h to 90 h, 3 h to 144 h, then 6 h."""
+    return 1 if step <= 90 else 3 if step <= 144 else 6
+
+
+def _extras(extra):
+    """``extra`` as (shortName, typeOfLevel, level) tuples: None, a shortName (on the surface), or a list of either."""
+    if extra is None:
+        return []
+    items = [extra] if isinstance(extra, (str, tuple)) else list(extra)
+    return [(x, 'surface', 0) if isinstance(x, str) else tuple(x) for x in items]
+
+
+def has_model_levels(step: int) -> bool:
+    """The order's model levels are 3-hourly to 144 h."""
+    return step % 3 == 0 and step <= 144
 SOIL_T = lambda la, lo, s, n: 284.0 - 0.5 * n + 0.2 * (la + 41.0)  # noqa: E731
 SOIL_M = lambda la, lo, s, n: 0.25 + 0.02 * n + 0.05 * np.cos(np.radians(lo * 9.0))  # noqa: E731
 
@@ -148,8 +185,11 @@ def _pack(ec, h, values, bits, edition):
     return ec.codes_get_message(h)
 
 
-def write_cycle(out_dir, init='2026-11-04T00', steps=STEPS, levels=LEVELS, dlon=1.0, feed='a1', sithick=False, faults=()):
-    """Write one cycle (``an`` file + one ``fc`` file per step) into ``out_dir``. Returns the paths."""
+def write_cycle(out_dir, init='2026-11-04T00', steps=STEPS, levels=LEVELS, dlon=1.0, feed='a1', sithick=False, faults=(),
+                extra=None):
+    """Write one cycle (``an`` file + one ``fc`` file per step) into ``out_dir``. Returns the paths. ``extra`` adds fields
+    to every step, as ECMWF might: a GRIB1 shortName on the surface (e.g. ``'lcc'``), or ``(shortName, typeOfLevel,
+    level)`` tuples (e.g. ``('t', 'isobaricInhPa', 850)``), or a list of either."""
     ec = _require_eccodes()
     faults = list(faults)
     init64 = np.datetime64(init, 'm')
@@ -189,6 +229,11 @@ def write_cycle(out_dir, init='2026-11-04T00', steps=STEPS, levels=LEVELS, dlon=
         ec.codes_set(h, 'shortName', 'lsm')
         an_msgs.append(_pack(ec, h, grid(area, land_fraction), 8, 1))
         ec.codes_release(h)
+        for x_short in (f[1] for f in faults if f[0] == 'an_extra'):  # a second field in the an file, unmapped
+            h, _, _ = _new(ec, 1, area, dlon, date, hour * 100, 0, data_type='an')
+            ec.codes_set(h, 'shortName', x_short)
+            an_msgs.append(_pack(ec, h, grid(area, lambda la, lo: 1.0 + 0.01 * (la + 41.0)), 8, 1))
+            ec.codes_release(h)
         if an_short is not None:
             h, _, _ = _new(ec, 1, area, dlon, date, hour * 100, 0, data_type='an')
             ec.codes_set(h, 'shortName', an_short)
@@ -213,7 +258,37 @@ def write_cycle(out_dir, init='2026-11-04T00', steps=STEPS, levels=LEVELS, dlon=
                 vals = grid(area, lambda la, lo: fn(la, lo, step))
                 if short in ACCUMULATED and step == 0:
                     vals = np.zeros_like(vals)  # step-0 fill
+                for f in faults:
+                    if f[0] == 'accum_range' and f[1] == short and f[2] == step:
+                        start = f[3] if len(f) > 3 else step - 1  # default: over the last hour, not from step 0
+                        ec.codes_set(h, 'stepType', 'accum')
+                        ec.codes_set(h, 'stepRange', f'{start}-{step}')
                 msgs.append(_pack(ec, h, vals, 16 if short in ACCUMULATED else 12, 1))
+                ec.codes_release(h)
+            for short, fn in WINDOWED.items():
+                if dropped(short, step, area):
+                    continue
+                h, _, _ = _new(ec, 1, area, dlon, date, hour * 100, step)
+                ec.codes_set(h, 'shortName', short)
+                if step == 0:
+                    vals = np.zeros_like(grid(area, terrain))  # ECMWF's placeholder 0 K
+                else:
+                    w = next((f[2] for f in faults if f[0] == 'window' and f[1] == step and (len(f) < 4 or f[3] == short)),
+                             window_hours(step))
+                    # stepType first, or GRIB1 keeps an instant step (the real files: timeRangeIndicator 2, and
+                    # ecCodes reports 'max' for mn2t too)
+                    ec.codes_set(h, 'stepType', 'max')
+                    ec.codes_set(h, 'stepRange', f'{step - w}-{step}')
+                    vals = grid(area, lambda la, lo: fn(la, lo, step))
+                msgs.append(_pack(ec, h, vals, 12, 1))
+                ec.codes_release(h)
+            for x_short, x_type, x_level in _extras(extra):
+                h, _, _ = _new(ec, 1, area, dlon, date, hour * 100, step)
+                ec.codes_set(h, 'shortName', x_short)
+                if x_type != 'surface':
+                    ec.codes_set(h, 'typeOfLevel', x_type)
+                    ec.codes_set(h, 'level', x_level)
+                msgs.append(_pack(ec, h, grid(area, lambda la, lo: 1.0 + 0.01 * (la + 41.0)), 12, 1))
                 ec.codes_release(h)
             h, _, _ = _new(ec, 1, area, dlon, date, hour * 100, step)
             ec.codes_set(h, 'shortName', 'sp')
@@ -251,9 +326,11 @@ def write_cycle(out_dir, init='2026-11-04T00', steps=STEPS, levels=LEVELS, dlon=
             h, _, _ = _new(ec, 2, area, dlon, date, hour * 100, step)
             ec.codes_set(h, 'shortName', 'mucape')
             ec.codes_set(h, 'typeOfLevel', 'mostUnstableParcel')
-            msgs.append(_pack(ec, h, grid(area, lambda la, lo: 500.0 + 0.0 * la), 16, 2))
+            msgs.append(_pack(ec, h, grid(area, lambda la, lo: 500.0 + 10.0 * (la + 41.0) + 5.0 * (lo - 170.0)), 16, 2))
             ec.codes_release(h)
-            # --- GRIB2 model levels, every message carrying pv
+            # --- GRIB2 model levels, every message carrying pv (the order's 3-hourly steps to 144 h only)
+            if not has_model_levels(step):
+                continue
             ps = grid(area, lambda la, lo: surface_pressure(la, lo, step))
 
             def ml(short, level, vals, bits=12):
