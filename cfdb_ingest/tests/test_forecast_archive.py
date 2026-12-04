@@ -70,6 +70,18 @@ def test_open_target_url_requires_read_flag(tmp_path):
             pass
 
 
+def test_open_handle_leaves_the_storage_mode_to_cfdb(tmp_path, monkeypatch):
+    """A remote open passes no storage argument, so an existing remote keeps its recorded mode and a new
+    one is grouped: neither group_bytes (None would force per-key on new remotes) nor num_groups."""
+    calls = []
+    monkeypatch.setattr(fa, 'open_edataset', lambda *a, **kw: calls.append(kw))
+    fa.open_handle({'bucket': 'b', 'db_key': 'k'}, tmp_path / 'x.cfdb', 'c',
+                   dataset_type='grid_forecast', lock_timeout=1, force_lock=False)
+    assert len(calls) == 1
+    assert 'group_bytes' not in calls[0]
+    assert 'num_groups' not in calls[0]
+
+
 # ---------------------------------------------------------------- retention (pure)
 
 

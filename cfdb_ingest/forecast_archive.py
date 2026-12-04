@@ -78,7 +78,8 @@ def open_handle(
             str(path),
             flag=flag,
             dataset_type=dataset_type,
-            num_groups=None,
+            # no group_bytes: an existing remote keeps its recorded storage mode, a new one is grouped
+            # (docs/guide/forecast-datasets.md, "Remote storage")
             lock_timeout=lock_timeout,
             force_lock=force_lock,
         )

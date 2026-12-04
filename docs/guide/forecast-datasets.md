@@ -102,11 +102,32 @@ with open_edataset(remote_conn, 'nz_ifs.cfdb', flag='w') as ds:
 ```
 
 `truncate` keeps the step and deletes whole out-of-range chunks; deletes reach the remote only
-through an `open_edataset` handle. Recommendation for EDatasets that receive one init per push:
-create them with `num_groups=None` (per-key objects) so a push moves exactly the new init's chunks.
+through an `open_edataset` handle.
 `truncate` is positional: an unmarked init (a run that never finished) older than the cutoff is
 dropped with the marked ones. The rolling-window policy itself -- `keep_days`, `min_keep`, protected
 inits, the two-commit push -- lives in [`forecast_archive`](forecast-archive.md).
+
+## Remote storage
+
+[`forecast_archive`](forecast-archive.md) passes no storage argument to `open_edataset`. An existing
+remote therefore keeps the mode it was created with, and a new remote is grouped: chunks are packed in
+write order into objects of up to `ebooklet.DEFAULT_GROUP_BYTES` (ebooklet 0.11 and later). A run
+uploads its init's chunks and tops up the partly filled last group. It also re-uploads two whole older
+groups, because a rewritten key keeps its group: the first group holds the `forecast_reference_time`
+chunk that each run appends to, and another holds the attributes that mark the init complete. Measured
+on 84 chunks of ~1 MB, that came to about twice the new data per run (2026-12-03). It is accepted for
+now and tracked as an ebooklet item in envlib's `OPEN_WORK.md`. Grouping is the default
+for a measured reason. A per-key remote makes one request per chunk, and reads are request-bound below
+about 1.5–2 MB per object (cfdb's `docs/guide/s3-remote.md`, "Chunk sizes for remote datasets").
+Per-key storage (`group_bytes=None`) is a deliberate choice, made when a dataset is created.
+
+The two IFS archives (`ifs-download` and `ifs-feed`) predate this rule and stay per-key. Their chunks
+are just under 1 MB (2026-12), so their full-init reads are request-bound. Neither was moved
+(2026-12-02): that would mean copying every cycle to a new remote, and the paid feed's old cycles exist
+only in its remote.
+
+A truncate on a grouped remote deletes lazily. The dropped chunks leave the index at once, but their
+bytes stay in their group until that group is repacked. A group with no live member left is dropped.
 
 ## Reading
 
