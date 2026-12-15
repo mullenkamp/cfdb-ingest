@@ -146,9 +146,31 @@ def _resolve_var_template(cfdb_name: str, chunk_shape, dtype=None):
     return stored_base + suffix, var_params, template_attrs
 
 
+def has_template(cfdb_name: str) -> bool:
+    """
+    Whether cfdb-vars holds a template for ``cfdb_name`` (short or full spelling, height suffix ignored). Without one,
+    ``create_cfdb_data_var`` stores an unpacked float32 under the bare name with no CF attrs -- and once a dataset
+    holds that, a later stack that has the template is refused (``_check_key_provenance``). A writer can refuse first.
+    """
+    base, _ = split_height_suffix(cfdb_name)
+    return _FULL_TO_SHORT.get(base, base) in short_name_map
+
+
 def stored_var_name(cfdb_name: str) -> str:
     """The name ``create_cfdb_data_var`` stores ``cfdb_name`` under."""
     return _resolve_var_template(cfdb_name, None)[0]
+
+
+def stored_names(mapping: Dict[str, dict], var_keys: List[str],
+                 region_size: Optional[Dict[str, int]] = None) -> List[str]:
+    """
+    The data variables ``convert`` stores for ``var_keys`` (mapping keys) when no ``names=`` override is
+    given: the same grouping (``group_variables``) and naming (``stored_var_name``) the write path uses, so a
+    caller that checks or reads those variables never keeps its own copy of the naming rule. One name per
+    stored variable (keys that share a variable, such as PREC_ACC's two sources, give one name).
+    """
+    level_vars, surface_vars, soil_vars, region_vars = group_variables(mapping, list(var_keys), region_size)
+    return [stored_var_name(g) for g in (*level_vars, *surface_vars, *soil_vars, *region_vars)]
 
 
 def create_cfdb_data_var(ds, cfdb_name: str, coord_names: Tuple[str, ...], chunk_shape: Tuple[int, ...],

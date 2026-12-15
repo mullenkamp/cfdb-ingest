@@ -5,13 +5,17 @@ stateless ``PREC_ACC`` precipitation source -- all on generated wrfout (``cfdb_i
 """
 
 import cfdb
+import h5py
+import msgspec
 import numpy as np
 import pytest
 from cfdb import dtypes
+from cfdb_vars.data_vars import data_var_defs
 
 from cfdb_ingest import forecast as fc
 from cfdb_ingest import wrf_synthetic as syn
-from cfdb_ingest.wrf import WrfIngest
+from cfdb_ingest.base import has_template, stored_names
+from cfdb_ingest.wrf import WRF_VARIABLE_MAPPING, WrfIngest
 
 NY, NX = 12, 10
 INIT = np.datetime64('2026-09-19T00', 'm')
@@ -251,3 +255,125 @@ def test_coarse_frames_leave_gaps_missing_not_nan(tmp_path):
         for lead in (24, 25, 27, 28, 46):
             np.testing.assert_allclose(_field(ds, 'air_temperature', lead), syn.expected('T2', lead, NY, NX), atol=0.06)
         assert {s[1] for _, s in fc.missing_chunks(ds, INIT) if s[1] >= 24} == {26, 29, 32, 35, 38, 41, 44, 47}
+
+
+# ---------------------------------------------------------------- a variable added to an existing archive (OLR, 0.10.1)
+# Inits A and C are written without OLR, B with it, as a forecast archive meets a config change. Seven leads keep it cheap.
+
+SHORT = np.arange(0, 7, dtype='int32')
+A, B, C = INIT, INIT + np.timedelta64(12, 'h'), INIT + np.timedelta64(24, 'h')
+OLR_NAME = 'outgoing_longwave_radiation'
+
+
+@pytest.fixture(scope='module')
+def three_runs(tmp_path_factory):
+    def run(init, fields):
+        return syn.write_run(tmp_path_factory.mktemp('run'), init, 6, NY, NX, variables=fields)
+    return run(A, syn.DEFAULT_FIELDS), run(B, syn.DEFAULT_FIELDS + ('OLR',)), run(C, syn.DEFAULT_FIELDS)
+
+
+def _whole(target, files, variables):
+    return WrfIngest(files).convert(target, dataset_type='grid_forecast', forecast_step_minutes=360, variables=variables,
+                                    leads=SHORT, chunk_shape=CHUNK, clip_nonneg=True)
+
+
+def _init_chunks(ds, idx):
+    """Raw stored bytes of every DATA chunk of the init at axis position ``idx``, by key ('{var}!{idx}.lead.h.y.x')."""
+    data_vars = set(ds.data_var_names)
+    return {k: bytes(ds._blt[k]) for k in ds._blt.keys()
+            if '!' in k and k.split('!', 1)[0] in data_vars and k.split('!', 1)[1].split('.')[0] == str(idx)}
+
+
+def test_a_variable_added_mid_archive(tmp_path, three_runs):
+    p = tmp_path / 'fc.cfdb'
+    _whole(p, three_runs[0], VARS)
+    with cfdb.open_dataset(str(p)) as ds:
+        before_a = _init_chunks(ds, 0)
+    assert len(before_a) == len(CFDB_NAMES) * len(SHORT)
+
+    _whole(p, three_runs[1], VARS + ['OLR'])
+    with cfdb.open_dataset(str(p)) as ds:
+        olr = ds[OLR_NAME]
+        # the template's name, encoding and attrs (a missing cfdb-vars template would store an unpacked 'olr')
+        assert olr.dtype.to_dict() == msgspec.to_builtins(data_var_defs[OLR_NAME].dtype)
+        assert olr.dtype.to_dict() == {'name': 'float32', 'precision': 1, 'dtype_encoded': 'uint16', 'offset': -1,
+                                       'fillvalue': 0}
+        for k, v in data_var_defs[OLR_NAME].attrs.items():
+            assert olr.attrs[k] == v
+        assert olr.attrs['cfdb_ingest_key'] == 'OLR'
+        assert olr.chunk_shape == ds['air_temperature'].chunk_shape == CHUNK
+        assert olr.coord_names == ds['surface_pressure'].coord_names
+        ib = fc.init_index(ds, B)                                    # 2: the axis steps 6-hourly (06z is empty)
+        for lead in (0, 3, 6):
+            np.testing.assert_allclose(np.squeeze(np.asarray(olr[ib, lead, 0, :, :].data)),
+                                       syn.expected('OLR', lead, NY, NX), atol=0.051)   # packed to 0.1 W m-2
+        assert np.isnan(np.asarray(olr[0, :, 0, :, :].data)).all()   # A was written before OLR existed
+        assert _init_chunks(ds, 0) == before_a                       # ... and none of its chunks changed
+        assert fc.missing_chunks(ds, B) == []
+        assert {v for v, _ in fc.missing_chunks(ds, A)} == {OLR_NAME} and len(fc.missing_chunks(ds, A)) == len(SHORT)
+        assert fc.missing_chunks(ds, A, variables=stored_names(WRF_VARIABLE_MAPPING, VARS)) == []
+        assert fc.complete_inits(ds) == [str(A), str(B)]
+
+    _whole(p, three_runs[2], VARS)                                   # OLR taken out of the config again
+    with cfdb.open_dataset(str(p)) as ds:
+        assert {v for v, _ in fc.missing_chunks(ds, C)} == {OLR_NAME}
+        assert fc.missing_chunks(ds, C, variables=stored_names(WRF_VARIABLE_MAPPING, VARS)) == []
+        assert fc.missing_chunks(ds, B, variables=stored_names(WRF_VARIABLE_MAPPING, VARS + ['OLR'])) == []
+
+
+def test_missing_chunks_variables_filter_refuses_a_vacuous_check(tmp_path):
+    with _bare(tmp_path / 'x.cfdb', (1, 1, 1, 3, 4)) as ds:
+        ds['a'][0, :, 0, :, :] = np.ones((3, 3, 4), dtype='float32')
+        assert fc.missing_chunks(ds, INIT, variables=['a']) == []
+        assert {v for v, _ in fc.missing_chunks(ds, INIT, variables=['b'])} == {'b'}   # named and never written
+        for bad in (['a', 'nope'], [], 'a', ['x']):                                     # 'x' is a coordinate
+            with pytest.raises(ValueError):
+                fc.missing_chunks(ds, INIT, variables=bad)
+
+
+def test_stored_names_are_what_convert_stores(tmp_path, three_runs):
+    keys = VARS + ['OLR']
+    p = tmp_path / 'fc.cfdb'
+    _whole(p, three_runs[1], keys)
+    with cfdb.open_dataset(str(p)) as ds:
+        assert sorted(stored_names(WRF_VARIABLE_MAPPING, keys)) == sorted(ds.data_var_names)
+    assert stored_names(WRF_VARIABLE_MAPPING, ['OLR']) == [OLR_NAME]
+    assert stored_names(WRF_VARIABLE_MAPPING, ['PREC_ACC']) == ['precipitation']   # two sources, one variable
+
+
+def test_olr_is_floored_at_zero(tmp_path):
+    """OLR is marked nonneg: under clip_nonneg (the forecast's setting) an undershoot is stored as 0."""
+    f = syn.write_wrfout(tmp_path / 'wrfout_d02_2026-09-19_00_00_00.nc', INIT, 2, NY, NX, variables=('T2', 'OLR'))
+    with h5py.File(f, 'r+') as h5:
+        h5['OLR'][1, 0, 0] = -0.5
+    p = tmp_path / 'fc.cfdb'
+    WrfIngest([f]).convert(p, dataset_type='grid_forecast', forecast_step_minutes=360, variables=['T2', 'OLR'],
+                           chunk_shape=CHUNK, clip_nonneg=True)
+    with cfdb.open_dataset(str(p)) as ds:
+        assert float(np.asarray(ds[OLR_NAME][0, 1, 0, 0:1, 0:1].data).ravel()[0]) == 0.0
+
+
+def test_has_template():
+    assert has_template('olr') and has_template('outgoing_longwave_radiation') and has_template('air_temperature_2m')
+    assert not has_template('no_such_field')
+    assert sorted(k for k, v in WRF_VARIABLE_MAPPING.items() if not has_template(v['cfdb_name'])) == []
+
+
+def test_stored_names_cover_level_and_soil_variables(wrf_single, tmp_path):
+    """On a real wrfout: surface, level (T beside T2, so T2 takes a height suffix) and soil keys in one call."""
+    keys = ['T2', 'T', 'Q2', 'PSFC', 'WIND10', 'U', 'SMOIS', 'TSLB', 'PWAT', 'GHT']
+    assert all(k in wrf_single.variables for k in keys)
+    p = tmp_path / 'mixed.cfdb'
+    wrf_single.convert(cfdb_path=p, variables=keys, start_date='2023-02-12T12:00', end_date='2023-02-12T12:00',
+                       bbox=(170.0, -45.0, 172.0, -43.0), target_levels=[500.0, 1000.0])
+    with cfdb.open_dataset(str(p)) as ds:
+        stored = sorted(ds.data_var_names)
+    assert sorted(stored_names(WRF_VARIABLE_MAPPING, keys)) == stored
+    assert 'air_temperature_2m' in stored and 'soil_moisture' in stored   # the suffix rule and a soil group are exercised
+
+
+def test_missing_chunks_refuses_a_variable_without_an_init_axis(tmp_path):
+    with _bare(tmp_path / 'x.cfdb', (1, 1, 1, 3, 4)) as ds:
+        ds.create.data_var.generic('static', ('latitude', 'longitude'), dtype=dtypes.dtype('float32'), chunk_shape=(3, 4))
+        with pytest.raises(ValueError, match='no forecast_reference_time axis'):
+            fc.missing_chunks(ds, INIT, variables=['a', 'static'])

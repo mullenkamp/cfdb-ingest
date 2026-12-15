@@ -143,6 +143,15 @@ WRF_VARIABLE_MAPPING = {
         'nonneg': True,
         'height': 0.0,
     },
+    'OLR': {
+        # top-of-atmosphere outgoing longwave: the field comparable with satellite infrared (GPM_MERGIR). Stored at
+        # height 0 like the other column/TOA quantities (PWAT, IVT); updated at each radiation call (radt)
+        'cfdb_name': 'olr',
+        'source_vars': ['OLR'],
+        'transform': None,
+        'nonneg': True,
+        'height': 0.0,
+    },
     'SNOWH': {
         'cfdb_name': 'snow_depth',
         'source_vars': ['SNOWH'],

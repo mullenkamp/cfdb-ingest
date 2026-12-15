@@ -29,7 +29,7 @@ uv run pytest cfdb_ingest/tests/test_era5.py::TestConvertSurface::test_2m_variab
 
 - `cfdb_ingest/`
   - `base.py` -- `H5Ingest` abstract base class. Handles variable classification (surface/level/soil), named height coordinates, cfdb dataset creation, and three population strategies (rechunkit, per-timestep, batch). Subclass hooks: `file_glob_pattern`, `x_coord_name`/`y_coord_name`, `_init_source_metadata()`, `_create_spatial_coords()`.
-  - `wrf.py` -- `WrfIngest(H5Ingest)` for WRF wrfout files. CRS parsing from MAP_PROJ, wind rotation via COSALPHA/SINALPHA, 3D eta-to-height/pressure interpolation, 53 variable mappings with ~30 transforms.
+  - `wrf.py` -- `WrfIngest(H5Ingest)` for WRF wrfout files. CRS parsing from MAP_PROJ, wind rotation via COSALPHA/SINALPHA, 3D eta-to-height/pressure interpolation, 55 variable mappings (0.10.1) with ~30 transforms.
   - `wrf.py` (0.7.0) -- `WrfPlevIngest(WrfIngest)` for WRF pressure-level diagnostics (`wrfplevels`, auxhist23): native `pressure` axis from `P_PL`, `p_lev_missing` -> NaN in `_post_block_transform`, U_PL/V_PL rotated with `grid_rotation` (analytic; `static_path` wrfout cross-check). Reference: `docs/reference/wrf-plevel-variables.md`.
   - `era5.py` -- `Era5Ingest(H5Ingest)` for NCAR ERA5 NetCDF files. One-variable-per-file handling with `_var_file_map`/`_var_time_map`. EPSG:4326 lat/lon grid. 94 variable mappings. Z disambiguation (pressure-level vs invariant). Split/combined output modes.
   - `ifs.py` -- `IfsIngest` for ECMWF IFS open-data forecast GRIB2 (one cycle per instance; standalone, no h5py machinery). Two-pass read (headers, then per (variable, level) decode/clip) into a `grid_forecast` dataset via `ForecastWriter`. 31 variable mappings; eccodes is the optional `ifs` extra (`eccodeslib` for CCSDS packing).
@@ -234,6 +234,13 @@ chunks, one write each; 3.0 GB peak per 840-h band).
 - `forecast.missing_chunks(ds, init)` -- every absent chunk of an init, probed by key presence (no fetch);
   the completeness check for incremental writers and the sweep a remote reader runs after `load()`.
   `forecast.init_index(ds, init)` matches by value.
+- **0.10.1** (wrf-forecasts plan `olr-archive-plan-1`): `missing_chunks(ds, init, variables=[...])` checks only the named
+  stored variables (a variable added to an archive later has no chunks for older inits; a writer checks what it writes,
+  a reader what it reads) and refuses an empty list, a bare string, an unknown name and a variable without an init
+  axis. `base.stored_names(mapping, keys)` gives the names `convert` stores (its own grouping and naming);
+  `base.has_template(cfdb_name)` says whether cfdb-vars has the template (without one a variable is stored unpacked,
+  and a later stack is refused). `WRF_VARIABLE_MAPPING['OLR']` (`olr`, top-of-atmosphere outgoing longwave; needs
+  cfdb-vars >= 0.2.11).
 - `WRF_VARIABLE_MAPPING['PREC_ACC']` -- `precip` from `PREC_ACC_NC + PREC_ACC_C` (new `sum` transform):
   stateless per-frame increments (namelist `prec_acc_dt` = history interval), the precipitation source for
   file-by-file ingests; innermost domain only. Refused together with `RAIN`.

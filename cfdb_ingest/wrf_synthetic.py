@@ -31,7 +31,7 @@ X_SLOPE = 0.001
 # Fields the generator knows how to write. 'PREC_ACC_*' and 'RAIN*' are derived from the same
 # per-lead increment; everything else is a smooth function of the lead.
 FIELDS = (
-    'T2', 'PSFC', 'Q2', 'U10', 'V10', 'TSK', 'SWDOWN', 'PBLH',
+    'T2', 'PSFC', 'Q2', 'U10', 'V10', 'TSK', 'SWDOWN', 'PBLH', 'OLR',
     'PREC_ACC_NC', 'PREC_ACC_C', 'RAINNC', 'RAINC', 'SNOWNC', 'SNOW_ACC_NC',
 )
 DEFAULT_FIELDS = ('T2', 'PSFC', 'U10', 'V10', 'PREC_ACC_NC', 'PREC_ACC_C', 'RAINNC', 'RAINC')
@@ -65,6 +65,8 @@ def base(name: str, lead: int) -> float:
         return 400.0 * max(0.0, np.sin(np.pi * (lead % 24) / 24.0))
     if name == 'PBLH':
         return 500.0 + 10.0 * (lead % 24)
+    if name == 'OLR':
+        return 200.0 + 2.5 * (lead % 24)    # W m-2; the gradient puts values between the 0.1 packing steps
     if name == 'PREC_ACC_NC':
         return increment_nc(lead)
     if name == 'PREC_ACC_C':

@@ -12,7 +12,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
   "cfdb>=0.10.0",
-  'cfdb-vars>=0.2.8',
+  'cfdb-vars>=0.2.11',   # 0.2.11: the 'olr' template; without it OLR would be stored untemplated, for good
   "typer>=0.12",
   "typing-extensions>=4.15.0",
   "wrf_to_int>=0.1.1",

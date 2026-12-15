@@ -346,7 +346,7 @@ def init_index(ds, init) -> int:
     return int(hits[0])
 
 
-def missing_chunks(ds, init) -> list:
+def missing_chunks(ds, init, variables=None) -> list:
     """
     Every chunk of ``init`` that is absent from the store, as ``(var_name, chunk_start)`` pairs
     (``chunk_start`` in absolute index space, i.e. the tuple in the chunk key).
@@ -354,13 +354,28 @@ def missing_chunks(ds, init) -> list:
     Probes KEY PRESENCE only -- ``key in blt`` -- which on an EDataset consults the remote index and
     the local file without fetching anything (``get_chunk`` would download every chunk it probed). An
     empty list is the condition for marking an init complete when it was written over several calls.
+
+    ``variables`` (stored names) limits the check to those variables; ``None`` checks every data variable
+    with an init axis. A variable added to an archive later has no chunks for the inits written before it,
+    so a writer checks the variables it writes and a reader the ones it reads. A named variable the dataset
+    does not hold, or one without an init axis, raises: a check of nothing must never read as "complete".
     """
     idx = init_index(ds, init)
+    if variables is None:
+        names = [n for n in ds.data_var_names if FRT in ds[n].coord_names]
+    else:
+        names = list(variables)
+        if isinstance(variables, str) or not names:
+            raise ValueError(f'variables must be a non-empty list of stored names, got {variables!r}')
+        absent = sorted(set(names) - set(ds.data_var_names))
+        if absent:
+            raise ValueError(f'variables {absent} are not in the dataset (data variables: {list(ds.data_var_names)})')
+        no_axis = sorted(n for n in names if FRT not in ds[n].coord_names)
+        if no_axis:
+            raise ValueError(f'variables {no_axis} have no {FRT} axis, so no init can be missing from them')
     missing = []
-    for name in ds.data_var_names:
+    for name in names:
         dv = ds[name]
-        if FRT not in dv.coord_names:
-            continue
         sel = tuple(idx if c == FRT else slice(None) for c in dv.coord_names)
         slices = _indexers.index_combo_all(sel, dv.get_coord_origins(), dv.shape)
         for key in _indexers.slices_to_keys(slices, name, dv.chunk_shape):

@@ -87,6 +87,12 @@ missing = forecast.missing_chunks(ds, init)   # [] when every chunk of the init 
 - **`forecast.missing_chunks(ds, init)`** enumerates every chunk key of the init and probes presence
   without fetching (`key in blt`); it is the completeness check, and the sweep a reader should run
   after `load()`ing an init from a remote (ebooklet skips keys absent from the remote index silently).
+- **`missing_chunks(ds, init, variables=[...])`** (0.10.1) checks only the named stored variables. A
+  variable added to an archive later (a new mapping key in the config) has no chunks for the inits
+  written before it, so those inits are complete yet `missing_chunks(ds, init)` lists the new variable:
+  a writer checks the variables it writes and a reader the ones it reads. `base.stored_names(mapping,
+  keys)` gives the names `convert` stores for a list of mapping keys. A named variable the dataset does
+  not hold raises, so a check of nothing cannot read as complete.
 
 Precipitation for an incremental WRF ingest comes from `PREC_ACC` (WRF's own per-interval
 accumulators), not `RAIN`: differencing running totals needs the previous frame, which the previous

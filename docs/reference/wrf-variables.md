@@ -17,7 +17,7 @@ In forecast mode (`dataset_type='grid_forecast'`) `time` becomes the pair `(fore
 Fixed height above ground, stored as `(time, height_Xm, y, x)`:
 
 **Non-negative variables (`clip_nonneg`, since 0.6.2).** `Q2`, `Q2_SH` (0.8.0), `SWDOWN`, `GLW`, `SNOW_VAR`,
-`SNOWH`, `PWAT` and `IVT` carry `'nonneg': True` in the mapping: quantities that cannot be negative but that WRF can undershoot (2 m
+`SNOWH`, `PWAT`, `IVT` and `OLR` (0.10.1) carry `'nonneg': True` in the mapping: quantities that cannot be negative but that WRF can undershoot (2 m
 mixing ratio reached −0.004 kg/kg in a 1 km nest's first hour). `convert(..., clip_nonneg=True)` floors them at 0
 (NaN kept); the default keeps the model's raw values, for diagnostics. Without the clip a negative mixing ratio is
 refused by the pre-write range check, since its template starts at 0. `PREC_ACC` is always clipped.
@@ -73,6 +73,7 @@ in the WRF guide for how resolution works.
 | `VIMF_TR_U` | `vimf_tr_u` | 0 m | VIMF_TR_U | native only (WRF ≥ 1.12) |
 | `VIMF_TR_V` | `vimf_tr_v` | 0 m | VIMF_TR_V | native only (WRF ≥ 1.12) |
 | `IVT` | `ivt` | 0 m | IVT | native only (WRF ≥ 1.12) |
+| `OLR` | `olr` (`outgoing_longwave_radiation`) | 0 m | OLR | direct (top-of-atmosphere outgoing longwave, W m⁻², updated at each radiation call; 0.10.1) |
 
 ## 3D level-interpolated variables
 
